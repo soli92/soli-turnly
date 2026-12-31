@@ -1,6 +1,7 @@
 ---
 name: vcs-preflight-protocol
-description: Snapshot READ-ONLY dello stato VCS (branch corrente vs atteso, detached HEAD, submodule non inizializzato, drift parent-ref vs submodule-HEAD) per ogni target code_paths. Produce tabella + comandi di remediation. Mai muta lo stato (PATTERN §15, EP-034 R.B7). Invocata da /vcs-status e dal dashboard /run.
+description: >-
+  Snapshot read-only dello stato VCS: branch vs atteso, detached HEAD, submodule non inizializzato, drift parent-ref vs submodule-HEAD. Produce tabella + comandi di remediation. Mai muta lo stato. Invocata da /vcs-status e dal dashboard /run.
 epic_id: EP-034
 pattern_version: "2.25"
 ---
@@ -65,6 +66,49 @@ git -C <factory-root> ls-tree HEAD <submodule_path> | awk '{print $3}'   # -> pa
 git -C <submodule_path> rev-parse HEAD                                     # -> sub_head
 ```
 Se `parent_ref != sub_head` → **drift** (segnala).
+
+## Step 2-bis — Remote perimeter staleness (EP-053, opt-in per submodule multi-utente)
+
+Check **informativo** applicabile ai target `submodule` con `branch_awareness.enabled: true`.
+Emette al più un WARN — non blocca mai (R.14). Eseguito dopo la raccolta dello stato locale
+(Step 2) e prima della determinazione del branch atteso (Step 3).
+
+Per ciascun target submodule eleggibile, esegui:
+
+```bash
+# Aggiorna i ref di tracking remoto (solo ref, non il working tree)
+git -C <submodule_path> fetch --quiet origin
+# File divergenti tra HEAD locale e tip remoto del branch base
+git -C <submodule_path> diff --name-only HEAD...origin/<base_branch>
+```
+
+dove `<base_branch>` è il branch corrente nel submodule (da Step 2) oppure il branch atteso
+da `branch-resolver` se già noto.
+
+Se l'intersezione tra {file remoti cambiati} e {glob del TSK `code_path`} è **non vuota**
+→ emetti WARN visibile:
+
+> **WARN — Remote perimeter staleness**: il branch remoto (`origin/<base_branch>`) ha
+> modifiche sui file nel tuo perimetro di lavoro (`<glob>`). Considera un `git pull`
+> prima di procedere per evitare race con collaboratori umani.
+
+Regole di applicazione:
+- Il WARN è **solo informativo** — non blocca il dispatch (R.14).
+- **Non eseguire `git pull` o `git merge` automaticamente.**
+- Se il `diff --name-only` restituisce lista vuota (o la sovrapposizione con `code_path` è
+  vuota) → nessun output; non emettere WARN inutili.
+- Se `git fetch` fallisce (rete assente, autenticazione) → log nota «remote staleness check
+  non eseguito (fetch fallito)» e prosegui senza WARN.
+- Applicabile **solo** ai target `submodule` con `branch_awareness.enabled: true`; gli altri
+  target restano no-op per questo step.
+
+> **Nota R.B7**: `git fetch --quiet origin` è permesso in questo step perché aggiorna
+> esclusivamente i ref di tracking remoto (`origin/*`), senza modificare HEAD, il working
+> tree, né la staging area. È classificato «read per lo stato locale» in questa skill.
+> Tutti gli altri comandi vietati da R.B7 (`pull`, `checkout`, `commit`, `reset`,
+> `submodule update`) restano proibiti.
+
+[^src: portale-servizi-factory .claude/skills/vcs-preflight-protocol.md §Step 2-bis — EP-053 backport 2026-07-30]
 
 ## Step 3 — Expected branch
 

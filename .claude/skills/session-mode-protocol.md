@@ -3,12 +3,8 @@ id: session-mode-protocol
 version: "1.0"
 scope: tutor EP-045 — modalita' di sessione Sblocco vs Apprendimento
 invoked_by: tutor.md
-description: >
-  Definisce le due modalita' di interazione del tutor EP-045: Sblocco (risposta
-  diretta senza domande di richiamo) e Apprendimento (loop di retrieval practice
-  con separazione Generator/Validator, principio P5). Gestisce il contratto di
-  dichiarazione all'avvio sessione, lo stato SESSION_MODE e l'aggiornamento dello
-  Student Model al termine di ogni ciclo Apprendimento.
+description: >-
+  Definisce le due modalita' del tutor: Sblocco (risposta diretta) e Apprendimento (loop retrieval practice con separazione Generator/Validator). Gestisce il contratto di dichiarazione all'avvio, lo stato SESSION_MODE e l'aggiornamento dello Student Model. Invocata da tutor.md.
 ---
 # Session Mode Protocol (EP-045)
 

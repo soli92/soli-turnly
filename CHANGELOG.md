@@ -3,6 +3,17 @@
 Formato ispirato a [Keep a Changelog](https://keepachangelog.com/).
 Versionamento allineato a `pattern_version` in `factory.config.yaml`.
 
+## [v2.52.0] — 2026-12-31
+
+Upgrade v2.42 → v2.52 con `tools/factory-upgrade-apply.py` del master (tag `v2.52.0`), nessun conflitto.
+Le nuove capability restano spente.
+
+### Changed
+
+- `PATTERN.md` diviso in indice + 4 moduli `PATTERN-*.md`.
+- `models.routing` allineato ai modelli dichiarati dagli agenti del master.
+- `.gitignore`: voci del master, con eccezioni per `tools/env/` e `visual/static/dist/`.
+
 ## [v2.42.0] — 2026-09-08
 
 Upgrade cumulativo v2.32 → v2.42 (10 delta), applicato in modalità

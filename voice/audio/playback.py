@@ -1,24 +1,24 @@
 """
-voice/audio/playback.py — Riproduzione audio sincrona via sounddevice (PortAudio).
+voice/audio/playback.py — Synchronous audio playback via sounddevice (PortAudio).
 
 Design:
-- `play()` e' sincrono: blocca finche' i dati sono stati riprodotti.
-  In Fase 1 la sequenzialita' e' voluta (US-143 Note Tecniche).
-  Per l'uso dentro `asyncio`, wrapparlo con `asyncio.to_thread(playback.play, ...)`.
-- `abort()` interrompe immediatamente il playback (barge-in Fase 3, US-144).
-  In Fase 1 viene usato per flush su errore.
-- `stop()` effettua un drain ordinato e poi chiude il device.
-- `sounddevice` e' importato lazily dentro ogni metodo che ne ha bisogno.
-- `PlaybackFarEndSink` (US-147 Fase 4): buffer circolare thread-safe che riceve
-  ogni frame TTS in riproduzione, esposto all'AECProcessor come reference far-end
-  per la cancellazione eco (cattura → AEC → VAD → STT).
+- `play()` is synchronous: blocks until data has been played.
+  In Phase 1 sequentiality is intentional (US-143 Technical Notes).
+  For use inside `asyncio`, wrap with `asyncio.to_thread(playback.play, ...)`.
+- `abort()` stops playback immediately (barge-in Phase 3, US-144).
+  In Phase 1 used for flush on error.
+- `stop()` performs an orderly drain then closes the device.
+- `sounddevice` is imported lazily inside each method that needs it.
+- `PlaybackFarEndSink` (US-147 Phase 4): thread-safe sample buffer with a read
+  cursor that receives each TTS clip during playback and hands the next frame to
+  AudioCapture as far-end reference for echo cancellation (capture → AEC → VAD → STT).
 
-Uso tipico (Fase 1, sequenziale):
+Typical usage (Phase 1, sequential):
     playback = AudioPlayback(config)
     playback.play(audio_array, samplerate=22050)
-    # blocca finche' l'audio e' terminato
+    # blocks until audio finishes
 
-    # Interruzione di emergenza (es. barge-in Fase 3):
+    # Emergency interrupt (e.g. barge-in Phase 3):
     playback.abort()
 """
 from __future__ import annotations
@@ -35,138 +35,214 @@ if TYPE_CHECKING:
 
 
 # ---------------------------------------------------------------------------
-# PlaybackFarEndSink — buffer circolare thread-safe per il segnale far-end
+# PlaybackFarEndSink — thread-safe circular buffer for far-end signal
 # ---------------------------------------------------------------------------
+
+def resample_linear(signal: "np.ndarray", from_rate: int, to_rate: int) -> "np.ndarray":
+    """Resample a mono float32 signal by linear interpolation (TSK-1281).
+
+    Output length is round(len * to_rate / from_rate); sample i of the output
+    is the input evaluated at time i / to_rate. Same rate: returned unchanged.
+    """
+    import numpy as _np  # noqa: PLC0415  # lazy: avoided when AEC disabled
+
+    if from_rate <= 0 or to_rate <= 0:
+        raise ValueError(f"invalid sample rate: {from_rate} -> {to_rate}")
+    x = _np.asarray(signal, dtype=_np.float32)
+    if from_rate == to_rate or len(x) == 0:
+        return x
+    n_out = int(round(len(x) * to_rate / from_rate))
+    t_out = _np.arange(n_out, dtype=_np.float64) * (from_rate / to_rate)
+    return _np.interp(t_out, _np.arange(len(x), dtype=_np.float64), x).astype(_np.float32)
+
 
 class PlaybackFarEndSink:
     """
-    Buffer circolare thread-safe per i frame audio TTS in riproduzione.
+    Thread-safe sample buffer with a read cursor for the far-end reference.
 
-    Fornisce la reference far-end all'AECProcessor: AudioPlayback notifica ogni
-    frame TTS riprodotto tramite `push()`; AudioCapture legge il frame piu'
-    recente tramite `get_latest()` nel callback real-time per usarlo come
-    segnale di riferimento AEC (US-147 Fase 4).
+    AudioPlayback queues every TTS clip with `push()`; AudioCapture consumes the
+    reference in its real-time callback with `read(n)`, which returns the next
+    `n` samples and advances the cursor. The reference therefore moves forward
+    with the capture callbacks (one frame per callback) instead of always
+    repeating the beginning of the clip (US-147 Phase 4).
 
-    Thread-safety: push() e get_latest() sono protetti da threading.Lock.
-    Il buffer e' una deque con maxlen fisso (circolare): i frame piu' vecchi
-    vengono scartati automaticamente quando il buffer e' pieno.
+    When the queued samples run out (clip finished or nothing played) `read()`
+    pads with zeros, so the result always has exactly `n` samples.
+
+    Sample rate: the reference is kept at the capture rate (`samplerate`,
+    default 16 kHz like AudioCapture). A clip pushed with a different rate
+    (piper TTS: 22050 Hz) is resampled by linear interpolation before being
+    queued, so one capture frame of `n` samples covers the same time span of
+    the clip (TSK-1281). No anti-alias filter: content above the capture
+    Nyquist (8 kHz) folds back, acceptable for an echo reference.
+
+    Limit: the cursor follows the capture clock, not the loudspeaker; the
+    acoustic output latency is not compensated.
+
+    Thread-safety: push(), read() and clear() are protected by threading.Lock.
 
     Args:
-        maxlen: capacita' massima del buffer circolare (default 32 frame).
-                A 30 ms/frame @ 16kHz, 32 frame = ~960 ms di storia.
+        max_samples: upper bound on queued, not yet read samples (default
+                     960000 = 60 s @ 16 kHz). Beyond it the oldest are dropped.
+        samplerate:  rate of the capture that reads the reference (default
+                     16000 Hz, AudioCapture's default).
     """
 
-    def __init__(self, maxlen: int = 32) -> None:
-        self._buffer: collections.deque = collections.deque(maxlen=maxlen)
+    def __init__(self, max_samples: int = 960_000, samplerate: int = 16_000) -> None:
+        self._samplerate = samplerate
+        self._chunks: collections.deque = collections.deque()
+        self._offset = 0  # read cursor inside _chunks[0]
+        self._queued = 0  # samples not yet read
+        self._max_samples = max_samples
         self._lock = threading.Lock()
 
-    def push(self, frame: "np.ndarray") -> None:
-        """Aggiunge un frame audio al buffer circolare (thread-safe).
+    @property
+    def samplerate(self) -> int:
+        """Rate of the queued reference (the capture rate)."""
+        return self._samplerate
+
+    def push(self, frame: "np.ndarray", samplerate: Optional[int] = None) -> None:
+        """Queue samples after the ones already queued (thread-safe).
 
         Args:
-            frame: PCM float32, shape (N,) mono — frame TTS in riproduzione.
+            frame:      PCM float32, shape (N,) mono: a TTS clip or part of it.
+            samplerate: rate of `frame` in Hz. None, or equal to the capture
+                        rate, queues it as is; otherwise it is resampled to
+                        the capture rate first.
         """
+        if samplerate is not None and samplerate != self._samplerate:
+            frame = resample_linear(frame, samplerate, self._samplerate)
         with self._lock:
-            self._buffer.append(frame)
+            self._chunks.append(frame)
+            self._queued += len(frame)
+            while self._queued > self._max_samples and self._chunks:
+                head = self._chunks[0]
+                excess = self._queued - self._max_samples
+                available = len(head) - self._offset
+                if excess >= available:
+                    self._chunks.popleft()
+                    self._offset = 0
+                    self._queued -= available
+                else:
+                    self._offset += excess
+                    self._queued -= excess
 
-    def get_latest(self) -> "Optional[np.ndarray]":
-        """Restituisce il frame piu' recente, o None se il buffer e' vuoto.
+    def read(self, n: int) -> "np.ndarray":
+        """Return the next `n` samples and advance the cursor (thread-safe).
 
-        Thread-safe: chiamabile dal thread real-time del callback PortAudio.
+        Pads with zeros when fewer than `n` samples are queued. Callable from
+        the PortAudio callback real-time thread.
         """
+        import numpy as _np  # noqa: PLC0415  # lazy: avoided when AEC disabled
+
+        out = _np.zeros(n, dtype=_np.float32)
         with self._lock:
-            if self._buffer:
-                return self._buffer[-1]
-            return None
+            filled = 0
+            while filled < n and self._chunks:
+                head = self._chunks[0]
+                take = min(n - filled, len(head) - self._offset)
+                out[filled:filled + take] = head[self._offset:self._offset + take]
+                filled += take
+                self._offset += take
+                self._queued -= take
+                if self._offset >= len(head):
+                    self._chunks.popleft()
+                    self._offset = 0
+        return out
+
+    def clear(self) -> None:
+        """Drop every queued sample (e.g. on barge-in)."""
+        with self._lock:
+            self._chunks.clear()
+            self._offset = 0
+            self._queued = 0
 
 
 class AudioPlayback:
     """
-    Riproduzione sincrona di audio numpy via sounddevice.
+    Synchronous numpy audio playback via sounddevice.
 
-    Thread-safety: `abort()` e' progettato per essere chiamato da un thread
-    diverso rispetto a `play()`. Lo stato interno e' protetto da `threading.Event`.
+    Thread-safety: `abort()` is designed to be called from a thread
+    different from `play()`. Internal state is protected by `threading.Event`.
     """
 
     def __init__(self, config: "VoiceConfig") -> None:  # noqa: F821
         """
-        Inizializza AudioPlayback con il config vocale.
+        Initialize AudioPlayback with voice config.
 
         Args:
-            config: VoiceConfig da `voice.config`. In Fase 1 il config e'
-                    usato per potenziali override futuri (device output, ecc.).
+            config: VoiceConfig from `voice.config`. In Phase 1 config is
+                    used for potential future overrides (output device, etc.).
         """
         self._config = config
-        # Device di output: stringa nome device o None (default sistema)
+        # Output device: device name string or None (system default)
         self._output_device = config.audio.output_device  # type: ignore[attr-defined]
         self._abort_event = threading.Event()
-        # Far-end sink per AEC (Fase 4, US-147): None di default (nessun AEC attivo).
-        # Impostato via set_far_end_sink() dall'assembler (voice/app.py) quando
+        # Far-end sink for AEC (Phase 4, US-147): None by default (no AEC active).
+        # Set via set_far_end_sink() by the assembler (voice/app.py) when
         # config.aec.enabled=True.
         self._far_end_sink: Optional["PlaybackFarEndSink"] = None
 
     def set_far_end_sink(self, sink: "PlaybackFarEndSink") -> None:
-        """Imposta il sink far-end per l'AEC (US-147 Fase 4).
+        """Set the far-end sink for AEC (US-147 Phase 4).
 
-        Ogni frame audio TTS in riproduzione viene inviato al sink via push()
-        prima che il playback inizi. AudioCapture legge il frame piu' recente
-        dal sink come reference far-end per l'AECProcessor nel suo callback.
+        The TTS clip is queued in the sink via push() before playback
+        starts. AudioCapture reads the next frame from the sink at every
+        callback as far-end reference for AECProcessor.
 
         Args:
-            sink: PlaybackFarEndSink istanza condivisa con AudioCapture.
+            sink: PlaybackFarEndSink instance shared with AudioCapture.
         """
         self._far_end_sink = sink
 
     # ------------------------------------------------------------------
-    # API pubblica
+    # Public API
     # ------------------------------------------------------------------
 
     def play(self, audio_data: "np.ndarray", samplerate: int = 22050) -> None:
         """
-        Riproduce un array numpy in modo sincrono (bloccante).
+        Play a numpy array synchronously (blocking).
 
-        Pulisce il flag di abort prima di avviare la riproduzione in modo che
-        una chiamata precedente ad `abort()` non contamini la riproduzione
-        successiva.
+        Clears the abort flag before starting playback so a previous call to
+        `abort()` does not contaminate the next playback.
 
         Args:
-            audio_data:  numpy array float32 con i campioni audio. Shape
-                         `(n_samples,)` mono o `(n_samples, channels)` stereo.
-            samplerate:  frequenza di campionamento in Hz (default 22050,
-                         tipico output TTS piper).
+            audio_data:  float32 numpy array with audio samples. Shape
+                         `(n_samples,)` mono or `(n_samples, channels)` stereo.
+            samplerate:  sample rate in Hz (default 22050,
+                         typical piper TTS output).
 
         Raises:
-            ImportError: se sounddevice non e' installato.
+            ImportError: if sounddevice is not installed.
         """
         try:
             import sounddevice as sd  # noqa: PLC0415
         except ImportError as exc:
             raise ImportError(
-                "sounddevice non trovato. "
-                "Installa le dipendenze vocali: pip install '.[voice]'"
+                "sounddevice not found. "
+                "Install the voice dependencies: pip install '.[voice]'"
             ) from exc
 
-        # Reset del flag: abort() chiamato prima di play() non deve fermare
-        # il play corrente.
+        # Reset flag: abort() called before play() must not stop current play.
         self._abort_event.clear()
 
-        # Far-end sink (AEC Fase 4, US-147): notifica il frame TTS come reference
-        # far-end prima che il playback inizi. AudioCapture legge il frame piu'
-        # recente dal sink durante il callback AEC. Normalizzato a mono (N,) float32.
+        # Far-end sink (AEC Phase 4, US-147): notify TTS frame as reference
+        # far-end before playback starts. AudioCapture reads the most recent
+        # frame from the sink during the AEC callback. Normalized to mono (N,) float32.
         if self._far_end_sink is not None:
-            import numpy as _np  # noqa: PLC0415  # lazy: evitato quando AEC disabilitato
+            import numpy as _np  # noqa: PLC0415  # lazy: avoided when AEC disabled
             _ref = _np.asarray(audio_data, dtype=_np.float32)
             if _ref.ndim > 1:
                 _ref = _ref[:, 0]
-            self._far_end_sink.push(_ref)
+            self._far_end_sink.push(_ref, samplerate=samplerate)
 
-        # sounddevice.play() e' non-bloccante; sounddevice.wait() blocca
-        # finche' il playback e' terminato (o finche' abort() chiama stop()).
+        # sounddevice.play() is non-blocking; sounddevice.wait() blocks
+        # until playback finishes (or until abort() calls stop()).
         sd.play(audio_data, samplerate=samplerate)
         try:
-            # Polling loop per onorare l'evento di abort senza busy-wait.
-            # sounddevice.wait() blocca senza timeout; usiamo get_stream per
-            # controllare il flag di abort con granularita' di 50 ms.
+            # Polling loop to honor abort event without busy-wait.
+            # sounddevice.wait() blocks without timeout; use get_stream to
+            # check abort flag with 50 ms granularity.
             import time as _time  # noqa: PLC0415
 
             while sd.get_stream().active:
@@ -175,16 +251,16 @@ class AudioPlayback:
                     break
                 _time.sleep(0.05)
         except Exception as _poll_exc:  # noqa: BLE001
-            # Stream già chiuso o altro errore non critico — non propaga.
-            # Log WARNING per rendere visibile PaErrorCode -9986 e simili.
-            log.warning("AudioPlayback: errore polling stream: %s", _poll_exc)
+            # Stream already closed or other non-critical error — do not propagate.
+            # WARNING log makes PaErrorCode -9986 and similar visible.
+            log.warning("AudioPlayback: stream polling error: %s", _poll_exc)
 
     def abort(self) -> None:
         """
-        Interrompe immediatamente il playback in corso (drop dei buffer).
+        Stop playback in progress immediately (buffer drop).
 
-        Thread-safe: puo' essere chiamato da qualsiasi thread.
-        Se non c'e' playback in corso, e' un no-op.
+        Thread-safe: can be called from any thread.
+        If no playback is in progress, this is a no-op.
         """
         try:
             import sounddevice as sd  # noqa: PLC0415
@@ -199,10 +275,10 @@ class AudioPlayback:
 
     def stop(self) -> None:
         """
-        Attende il termine del playback corrente (drain ordinato) poi chiude.
+        Wait for current playback to finish (orderly drain) then close.
 
-        A differenza di `abort()`, non interrompe i buffer gia' avviati.
-        Usato per shutdown pulito del modulo.
+        Unlike `abort()`, does not interrupt buffers already started.
+        Used for clean module shutdown.
         """
         try:
             import sounddevice as sd  # noqa: PLC0415

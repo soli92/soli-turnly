@@ -1,6 +1,6 @@
 ---
 name: react-mapping
-description: Mapping provider-specific per il backend react (T1) del Prototype Generation Layer (EP-035, PATTERN §26 candidato). Definisce come generare componenti React (.tsx/.jsx), storie Storybook e fixture dati dato uno spec/intent in input. Invocata da prototype-generation-protocol Fase 2 quando selected_backend == react. Produce artefatti production-ready handoff-ready per fe-dev.
+description: Mapping provider-specific per il backend react del Prototype Generation Layer. Genera componenti React (.tsx/.jsx), storie Storybook e fixture dato uno spec/intent. Invocata da prototype-generation-protocol Fase 2 quando selected_backend == react.
 epic_id: EP-035
 us_id: US-124
 pattern_version: "2.25"
@@ -437,10 +437,9 @@ Esempio con `output_path: "output/prototypes"`, `slug: "login-form"`, `Component
   provider-agnostic + skill provider-specific. EP-035 replica il pattern publisher
   (ADR-EP035-003 GO).
 
-**Nota sul path dichiarato in `prototype-generation-protocol` Fase 2**: la tabella in
-quel file cita `.claude/skills/react-prototype-mapping.md` (convenzione alternativa).
-Questa skill vive in `.claude/skills/react-mapping.md` (path canonico dichiarato in
-TSK-238 `code_path`). In caso di disambiguazione, questo file e' quello corretto.
+**Path canonico**: questa skill vive in `.claude/skills/react-mapping.md` (dichiarato in
+TSK-238 `code_path`), ed e' il path che cita la tabella di `prototype-generation-protocol` Fase 2
+(prima citava un nome alternativo mai esistito, corretto in EP-133).
 
 [^src: wiki/concepts/backend-adaptive-prototyping.md §I quattro tier di backend]
 [^src: wiki/concepts/prototype-generation-capability.md §Configurazione (blocco factory.config.yaml)]

@@ -3,13 +3,7 @@ id: epistemic-tag-protocol
 version: "1.0"
 scope: tutor EP-045 — modello epistemico safety layer
 invoked_by: tutor.md
-description: >
-  Modello epistemico del tutor EP-045. Classifica ogni affermazione in L1
-  (eseguibile), L2 (documentato) o L3 (giudizio-team); applica i guard
-  INV-T1/T2/T3 che impediscono affermazioni non ancorate; definisce il formato
-  dei tag di output e la separazione Generator/Validator (principio P5).
-  Questo e' il safety layer del tutor: senza di esso le invarianti INV-T1/T2
-  non sono applicabili.
+description: Safety layer del tutor. Classifica affermazioni in L1 (eseguibile), L2 (documentato) o L3 (giudizio-team); applica guard contro affermazioni non ancorate; definisce tag di output e separazione Generator/Validator. Invocata da tutor.md.
 ---
 # Protocollo Epistemico del Tutor (EP-045)
 

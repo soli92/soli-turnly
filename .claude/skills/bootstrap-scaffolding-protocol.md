@@ -1,6 +1,6 @@
 ---
 name: bootstrap-scaffolding-protocol
-description: Skill di scaffolding dei file/directory L1-L5 + adapter `.claude/` (PATTERN §1, §12). Genera root files (PATTERN.md, CLAUDE.md, factory.config.yaml), directory L1-L5 + side-channel (memory, code_quality), copia condizionale di agenti/skill/commands in base a topology/CQRL/multi-repo. Invocata dal meta-prompt factory-bootstrap v2.12 dopo input + multirepo.
+description: Skill di scaffolding file/directory L1-L5 + adapter .claude/. Genera root files (PATTERN.md, CLAUDE.md, factory.config.yaml), directory L1-L5 + side-channel, copia condizionale agenti/skill/commands in base a topology/CQRL/multi-repo. Invocata da factory-bootstrap dopo input + multirepo.
 ---
 # Skill — Bootstrap scaffolding
 

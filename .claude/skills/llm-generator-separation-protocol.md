@@ -1,6 +1,7 @@
 ---
 name: llm-generator-separation-protocol
-description: Skill 5-fasi per il pattern LLM-Generator Separation (EP-019). Riceve spec parametrica dal fe-dev (YAML name/type/props/variants/theme_tokens), risolve il generatore deterministico configurato (plop|yeoman), invoca run-generator.sh, raccoglie output. Fuori-template → spec custom, generatore non invocato. No-op a `design_intelligence.generator_tool: none` / `enabled: false`. ADR-069.
+description: >-
+  Skill 5-fasi per LLM-Generator Separation. Riceve spec parametrica (name/type/props/variants/theme_tokens), risolve il generatore deterministico (plop|yeoman), invoca run-generator.sh, raccoglie output. Fuori-template → spec custom. No-op se design_intelligence.generator_tool: none.
 ---
 # Protocollo LLM-Generator Separation — spec parametrica → generatore deterministico
 
@@ -17,8 +18,8 @@ Develop FE.
 Il branch fuori-template + la nuova-spec su reject del Critic/Judge preservano questa
 separazione nel ciclo di refinement (ADR-069 §D §E).
 
-Riferimenti: [`ADR-069`](../../design_&_architecture/decisions/ADR-069.md) (confine
-responsabilità, opzione b, fuori-template, no-op), [`ADR-068`](../../design_&_architecture/decisions/ADR-068.md)
+Riferimenti: `ADR-069` (confine
+responsabilità, opzione b, fuori-template, no-op), `ADR-068`
 (tema read-only R.D1, theme_tokens dall'art_director_spec).
 Wiki: [[llm-generator-separation]], [[art-director-coordination]].
 

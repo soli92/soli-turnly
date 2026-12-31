@@ -5,6 +5,7 @@ capability: EP-015
 opt_in: compression.output.consistency_check.enabled
 actor: consistency-checker
 pattern_refs: [evaluator-optimizer, fail-closed]
+description: Verifica in 5 step se l'output di un sub-agent contraddice il decision_anchor (EP-015) per prevenire drift semantico tra decisioni prese e artefatti prodotti. Invocabile solo da consistency-checker, non da sub-agent su se stesso.
 ---
 
 # Skill: consistency-check-protocol

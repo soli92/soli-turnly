@@ -1,13 +1,13 @@
-"""voice/tests/test_stt_corrections.py — Test dizionario correzioni post-STT.
+"""voice/tests/test_stt_corrections.py — Post-STT corrections dictionary tests.
 
-Copre i misrecognition rilevati nella sessione E2E 2026-07-10:
+Covers the misrecognitions found in the E2E session 2026-07-10:
   - "tasche" → "task"
   - "camman" → "kanban"
   - "Vod" → "VAD"
   - "in spree" → "handsfree"
   - "dicionario" → "dizionario"
-  - Stringhe senza match: restituite invariate
-  - Stringa vuota: restituita invariata
+  - Strings without a match: returned unchanged
+  - Empty string: returned unchanged
 """
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ class TestApplyCorrections:
     def test_no_match_unchanged(self):
         assert apply_corrections("Ciao come stai?") == "Ciao come stai?"
 
-    # --- Termini dominio factory ---
+    # --- Factory domain terms ---
 
-    def test_tasche_to_task(self):
+    def test_misheard_task_is_corrected(self):
         result = apply_corrections("Quante tasche sono aperte?")
         assert "task" in result.lower()
         assert "tasche" not in result.lower()
@@ -39,7 +39,7 @@ class TestApplyCorrections:
         result = apply_corrections("stato del canban")
         assert "kanban" in result.lower()
 
-    # --- Acronimi tecnici ---
+    # --- Technical acronyms ---
 
     def test_vod_to_vad(self):
         result = apply_corrections("il vod non funziona")
@@ -57,17 +57,17 @@ class TestApplyCorrections:
         result = apply_corrections("attiva inspree")
         assert "handsfree" in result.lower()
 
-    # --- Parole italiane ---
+    # --- Italian words ---
 
-    def test_dicionario_to_dizionario(self):
+    def test_misspelled_dictionary_is_corrected(self):
         result = apply_corrections("il mio dicionario")
         assert "dizionario" in result.lower()
         assert "dicionario" not in result.lower()
 
-    # --- Sessione reale completa ---
+    # --- Full real session ---
 
     def test_session_utterance_7_kanban_task(self):
-        """Utterance #7 sessione E2E: 'Quanti tasche sono attualmente aperti sul camman?'"""
+        """E2E session utterance #7: 'Quanti tasche sono attualmente aperti sul camman?'"""
         raw = "Quanti tasche sono attualmente aperti sul camman?"
         result = apply_corrections(raw)
         assert "task" in result.lower()
@@ -76,23 +76,23 @@ class TestApplyCorrections:
         assert "camman" not in result.lower()
 
     def test_session_utterance_3_vad(self):
-        """Utterance #3 sessione E2E: 'Vod con pause e eccetera'"""
+        """E2E session utterance #3: 'Vod con pause e eccetera'"""
         raw = "Vod con pause e eccetera"
         result = apply_corrections(raw)
         assert "VAD" in result
 
     def test_session_utterance_13_handsfree(self):
-        """Utterance #13 sessione E2E: 'Ok, attiva modalità in spree'"""
+        """E2E session utterance #13: 'Ok, attiva modalità in spree'"""
         raw = "Ok, attiva modalità in spree"
         result = apply_corrections(raw)
         assert "handsfree" in result.lower()
 
-    # --- Stabilità: no false positive ---
+    # --- Stability: no false positive ---
 
-    def test_no_false_positive_on_compito(self):
-        """'task' corretto non deve triggerare su parole diverse."""
+    def test_no_false_positive_on_similar_word(self):
+        """A corrected 'task' must not trigger on different words."""
         result = apply_corrections("ho un compito da fare")
-        assert "task" not in result  # "compito" non deve diventare "task"
+        assert "task" not in result  # "compito" must not become "task"
 
     def test_no_false_positive_on_handsfree_already_correct(self):
         result = apply_corrections("attiva handsfree")

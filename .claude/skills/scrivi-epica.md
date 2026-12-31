@@ -18,7 +18,7 @@ Slug: lowercase, spazi→`-`, rimuovi `()/'`, max 40 char.
 ---
 id: EP-XXX
 title: <titolo>
-status: defined | in-progress | done
+status: defined | in_progress | done
 priority: high | medium | low
 confidence: XX%
 confidence_rationale: <1-2 frasi>
@@ -38,8 +38,8 @@ Se aggiungi `risk_classification:`, vedi PATTERN §5 per lo schema completo (opt
   scheduler a livello roadmap (PATTERN §18). Due epiche con `depends_on`
   disgiunti possono essere lavorate da team/agenti diversi in parallelo.
   Una epica con `depends_on` non vuoto e qualche EP referenziata `defined` o
-  `in-progress` resta `defined`; transita a `in-progress` quando le sue
-  prerequisite sono almeno `in-progress`.
+  `in_progress` resta `defined`; transita a `in_progress` quando le sue
+  prerequisite sono almeno `in_progress`.
 
 ## Corpo
 

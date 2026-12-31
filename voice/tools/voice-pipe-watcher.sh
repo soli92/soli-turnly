@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-# voice/tools/voice-pipe-watcher.sh — Watcher visibilità voice channel (provider-agnostic).
+# voice/tools/voice-pipe-watcher.sh — Voice channel visibility watcher (provider-agnostic).
 #
-# Monitora voice-in.json (utterance) e voice-state.json (stati FSM) e stampa
-# eventi leggibili su stdout, pronti per essere ingestati dal Monitor tool di Claude Code.
+# Monitors voice-in.json (utterance) and voice-state.json (FSM states) and prints
+# readable events to stdout, ready for Claude Code Monitor tool ingestion.
 #
-# Funziona con QUALUNQUE provider runtime (claude-code, file-pipe, mock):
-#   - voice-in.json   — scritto dalla FSM dopo ogni trascrizione confermata
-#   - voice-state.json — scritto dalla FSM ad ogni transizione di stato
+# Works with ANY runtime provider (claude-code, file-pipe, mock):
+#   - voice-in.json   — written by FSM after each confirmed transcription
+#   - voice-state.json — written by FSM on each state transition
 #
-# Non scrive mai nulla: accesso puramente in lettura (observer pattern).
+# Never writes anything: read-only access (observer pattern).
 #
-# Fix race condition (feedback #10 E2E 2026-07-10): 50ms delay dopo inbox touch.
+# Fix race condition (feedback #10 E2E 2026-07-10): 50ms delay after inbox touch.
 #
-# Emoji stato → etichetta leggibile in chat:
+# State emoji → readable chat label:
 #   IDLE          → 🔇 In attesa
 #   CATTURA       → 🎙️  Ascolto...
 #   TRASCRIZIONE  → ✍️  Trascrivo...
 #   ELABORAZIONE  → ⚙️  Elaboro... [testo]
 #   PARLATO       → 🔊 Rispondo...
 #
-# Uso (via Monitor tool in Claude Code):
+# Usage (via Monitor tool in Claude Code):
 #   command: bash voice/tools/voice-pipe-watcher.sh
 
 INBOX="$HOME/.local/share/soli-voice/voice-in.json"
 STATE="$HOME/.local/share/soli-voice/voice-state.json"
 
-# Inizializza mtime CORRENTI (ignora file già presenti al boot — evita fire immediato)
+# Initialize CURRENT mtimes (ignore files present at boot — avoid immediate fire)
 last_inbox_mtime=$(stat -f "%m" "$INBOX" 2>/dev/null || echo "0")
 last_state_mtime=$(stat -f "%m" "$STATE" 2>/dev/null || echo "0")
 
@@ -41,11 +41,11 @@ _state_emoji() {
 }
 
 while true; do
-    # --- Nuova utterance trascritta ---
+    # --- New transcribed utterance ---
     if [ -f "$INBOX" ]; then
         cur_inbox=$(stat -f "%m" "$INBOX" 2>/dev/null || echo "0")
         if [ "$cur_inbox" != "$last_inbox_mtime" ]; then
-            sleep 0.05  # Fix race: attendi completamento scrittura
+            sleep 0.05  # Fix race: wait for write completion
             if [ -f "$INBOX" ]; then
                 text=$(python3 -c "import json,sys; d=json.load(open('$INBOX')); print(d.get('text',''))" 2>/dev/null)
                 if [ -n "$text" ]; then
@@ -56,7 +56,7 @@ while true; do
         fi
     fi
 
-    # --- Transizione FSM ---
+    # --- FSM transition ---
     if [ -f "$STATE" ]; then
         cur_state=$(stat -f "%m" "$STATE" 2>/dev/null || echo "0")
         if [ "$cur_state" != "$last_state_mtime" ]; then

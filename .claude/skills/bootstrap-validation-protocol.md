@@ -1,6 +1,6 @@
 ---
 name: bootstrap-validation-protocol
-description: Skill di validazione + report finale del meta-prompt factory-bootstrap v2.12 (PATTERN §13-§19). Esegue 24 check di accettazione (struttura, topology, VCS, kanban_publish, scheduler, CQRL, multi-repo, coupling), gestisce wiki feeding source post-scaffolding (copia PDF / `/repo-sync` loop / Figma reminder), produce report finale con prossimi step.
+description: Skill di validazione e report finale del factory-bootstrap. Esegue 24 check di accettazione (struttura, topology, VCS, scheduler, CQRL, multi-repo, coupling), gestisce wiki feeding source post-scaffolding (PDF / repo-sync / Figma), produce report con prossimi step.
 ---
 # Skill — Bootstrap validation + final report
 

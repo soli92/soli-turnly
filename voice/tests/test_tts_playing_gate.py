@@ -1,15 +1,15 @@
-"""voice/tests/test_tts_playing_gate.py — Regressione gate tts_playing (US-166).
+"""voice/tests/test_tts_playing_gate.py — tts_playing gate regression (US-166).
 
-Cinque test case corrispondenti agli Acceptance Criteria di US-166 (C2):
+Five test cases matching the Acceptance Criteria of US-166 (C2):
 
-  TG-1 (AC1): gate blocca transizione CATTURA con _tts_playing=True + WARNING loggato
-  TG-2 (AC2): watchdog resetta flag dopo timeout
-  TG-3 (AC3): gate attivo anche con aec.enabled=False
-  TG-4 (AC4): completamento TTS normale → flag False, flusso nominale OK
-  TG-5 (AC5): assenza euristica cooldown device-name nel sorgente FSM
+  TG-1 (AC1): gate blocks the CATTURA transition with _tts_playing=True + WARNING logged
+  TG-2 (AC2): watchdog resets the flag after the timeout
+  TG-3 (AC3): gate active also with aec.enabled=False
+  TG-4 (AC4): normal TTS completion → flag False, nominal flow OK
+  TG-5 (AC5): no device-name cooldown heuristic in the FSM source
 
-Framework: pytest. Nessun pytest-asyncio richiesto (async via asyncio.run()).
-Nessun hardware audio: mock FSM con iniezione dipendenze.
+Framework: pytest. No pytest-asyncio required (async via asyncio.run()).
+No audio hardware: mock FSM with dependency injection.
 
 [^src: management/kanban/EP-046-voice-hardening/US-166-invariante-fsm-no-cattura-durante-parlato/TSK-369.md]
 """
@@ -32,12 +32,12 @@ from voice.core.state_machine import VoiceStateMachine
 
 
 def _build_fsm(aec_enabled: bool = False) -> VoiceStateMachine:
-    """Costruisce una FSM con dipendenze mock (nessun hardware audio)."""
+    """Build an FSM with mock dependencies (no audio hardware)."""
     cfg = VoiceConfig()
     cfg.aec.enabled = aec_enabled
     cfg.barge_in.enabled = False
     cfg.wake_word.enabled = False
-    # playing_watchdog_s = 10 è il default introdotto da TSK-367
+    # playing_watchdog_s = 10 is default introduced by TSK-367
 
     capture = MagicMock()
     capture.queue = _queue_module.Queue()
@@ -64,60 +64,60 @@ def _build_fsm(aec_enabled: bool = False) -> VoiceStateMachine:
 
 
 def _run(coro):
-    """Esegue una coroutine con asyncio.run() (no pytest-asyncio)."""
+    """Run a coroutine with asyncio.run() (no pytest-asyncio)."""
     return asyncio.run(coro)
 
 
 # ===========================================================================
-# TG-1: Gate blocca CATTURA quando tts_playing=True
+# TG-1: Gate blocks CATTURA when tts_playing=True
 # ===========================================================================
 
 
-def test_gate_blocks_cattura_when_tts_playing(caplog):
-    """AC1: con _tts_playing=True in continuous_mode la FSM rimane IDLE + WARNING.
+def test_gate_blocks_capture_when_tts_playing(caplog):
+    """AC1: with _tts_playing=True in continuous_mode the FSM stays IDLE + WARNING.
 
-    La FSM deve:
-    - restituire senza transitare a CATTURA
-    - loggare un WARNING contenente "bloccata"
-    - lasciare fsm.state == "IDLE"
+    The FSM must:
+    - return without moving to CATTURA
+    - log a WARNING containing "blocked"
+    - leave fsm.state == "IDLE"
     """
     fsm = _build_fsm()
-    # Flag attivo con timestamp fresco: il watchdog NON deve scattare
+    # Active flag with fresh timestamp: watchdog must NOT trigger
     fsm._tts_playing = True
     fsm._tts_playing_since = time.monotonic()
     fsm._continuous_mode = True
 
     with caplog.at_level(logging.WARNING, logger="voice.core.state_machine"):
-        # atomic_write_json patchato: nessuna transizione avviene, ma la patch
-        # è difensiva per evitare scritture su disco in futuro refactoring.
+        # atomic_write_json patched: no transition occurs, but patch
+        # is defensive to avoid disk writes in future refactoring.
         with patch("voice.core.side_channel.atomic_write_json"):
             _run(fsm.run_once())
 
     assert fsm.state == "IDLE", (
-        f"FSM deve rimanere IDLE con TTS in corso, ma stato = {fsm.state!r}"
+        f"The FSM must stay IDLE while TTS is playing, but state = {fsm.state!r}"
     )
-    assert any("bloccata" in r.message for r in caplog.records), (
-        "Deve essere loggato almeno un WARNING contenente 'bloccata'"
+    assert any("blocked" in r.message for r in caplog.records), (
+        "At least one WARNING containing 'blocked' must be logged"
     )
 
 
 # ===========================================================================
-# TG-2: Watchdog resetta _tts_playing dopo timeout
+# TG-2: Watchdog resets _tts_playing after timeout
 # ===========================================================================
 
 
 def test_watchdog_resets_tts_playing_after_timeout():
-    """AC2: se il TTS è bloccato da più di playing_watchdog_s, il flag viene azzerato.
+    """AC2: if TTS stuck longer than playing_watchdog_s, flag is cleared.
 
-    Simula la condizione estratta da run_once() (watchdog block) senza invocare
-    l'intero ciclo (evita dipendenze hardware del path CATTURA/PARLATO).
+    Simulates the condition extracted from run_once() (watchdog block) without invoking
+    the whole cycle (avoids the hardware dependencies of the CATTURA/PARLATO path).
     """
     fsm = _build_fsm()
     fsm._tts_playing = True
-    # 15 secondi fa, ben oltre il timeout di 10 s (TTSConfig.playing_watchdog_s)
+    # 15 seconds ago, well beyond the 10 s timeout (TTSConfig.playing_watchdog_s)
     fsm._tts_playing_since = time.monotonic() - 15
 
-    # Riproduce la logica watchdog di run_once() (TSK-368)
+    # Reproduce watchdog logic from run_once() (TSK-368)
     if (
         fsm._tts_playing
         and time.monotonic() - fsm._tts_playing_since > fsm._config.tts.playing_watchdog_s
@@ -125,88 +125,88 @@ def test_watchdog_resets_tts_playing_after_timeout():
         fsm._tts_playing = False
 
     assert fsm._tts_playing is False, (
-        "Watchdog deve azzerare _tts_playing quando il timeout è scaduto"
+        "The watchdog must reset _tts_playing when the timeout has expired"
     )
 
 
 # ===========================================================================
-# TG-3: Gate attivo anche con aec.enabled=False
+# TG-3: Gate active even with aec.enabled=False
 # ===========================================================================
 
 
 def test_gate_active_with_aec_disabled():
-    """AC3: il gate _tts_playing funziona indipendentemente da aec.enabled.
+    """AC3: the _tts_playing gate works independently of aec.enabled.
 
-    Verifica che:
-    - _tts_playing esista come attributo della FSM
-    - aec.enabled=False non alteri la presenza o leggibilità del flag
-    - il flag True sia preservato (il gate si fonda su di esso, non su AEC)
+    Verifies that:
+    - _tts_playing exists as an attribute of the FSM
+    - aec.enabled=False does not alter the presence or readability of the flag
+    - the True flag is preserved (the gate is based on it, not on AEC)
     """
     fsm = _build_fsm(aec_enabled=False)
     fsm._tts_playing = True
 
     assert hasattr(fsm, "_tts_playing"), (
-        "_tts_playing deve essere un attributo di VoiceStateMachine"
+        "_tts_playing must be an attribute of VoiceStateMachine"
     )
     assert fsm._tts_playing is True, (
-        "Il flag deve essere True e leggibile con aec.enabled=False"
+        "The flag must be True and readable with aec.enabled=False"
     )
     assert not fsm._config.aec.enabled, (
-        "aec.enabled deve essere False in questo scenario di test"
+        "aec.enabled must be False in this test scenario"
     )
-    # Il gate legge _tts_playing, non aec.enabled: se fosse condizionale su AEC
-    # il flag sarebbe ignorato — la presenza e il valore confermano il contratto.
+    # Gate reads _tts_playing, not aec.enabled: if conditional on AEC
+    # the flag would be ignored — its presence and value confirm the contract.
 
 
 # ===========================================================================
-# TG-4: Completamento TTS → flag False, flusso nominale OK
+# TG-4: TTS completion → flag False, nominal flow OK
 # ===========================================================================
 
 
 def test_tts_completion_clears_flag():
-    """AC4: dopo il completamento TTS il flag _tts_playing deve essere False.
+    """AC4: after the TTS completes the _tts_playing flag must be False.
 
-    Il finally block del path PARLATO (sia sequential che barge-in) azzera
-    il flag indipendentemente da errori TTS. Questo test verifica la transizione
-    di stato flag True → False e che dopo il reset il gate non blocchi più.
+    The finally block of the PARLATO path (both sequential and barge-in) resets
+    the flag regardless of TTS errors. This test verifies the flag state transition
+    True -> False and that after the reset the gate no longer blocks.
     """
     fsm = _build_fsm()
 
-    # Simula: TTS avviato (path PARLATO)
+    # Simulate: TTS started (PARLATO path)
     fsm._tts_playing = True
     fsm._tts_playing_since = time.monotonic()
     assert fsm._tts_playing is True
 
-    # Simula: finally block completamento TTS (TSK-368 — entrambi i path)
+    # Simulate: finally block TTS completion (TSK-368 — both paths)
     fsm._tts_playing = False
 
     assert fsm._tts_playing is False, (
-        "_tts_playing deve essere False dopo il completamento TTS"
+        "_tts_playing must be False after the TTS completes"
     )
-    # Dopo il reset il gate è aperto: la transizione a CATTURA è possibile
+    # After reset gate is open: transition to CATTURA is possible
     assert not fsm._tts_playing, (
-        "Con _tts_playing=False la transizione a CATTURA non è bloccata"
+        "With _tts_playing=False the transition to CATTURA is not blocked"
     )
 
 
 # ===========================================================================
-# TG-5: Assenza euristica cooldown device-name
+# TG-5: no device-name cooldown heuristic
 # ===========================================================================
 
 
 def test_no_device_name_cooldown_heuristic():
-    """AC5: l'euristica cooldown basata sul nome device non deve esistere nella FSM.
+    """AC5: the cooldown heuristic based on the device name must not exist in the FSM.
 
-    Prima di US-166 era presente una logica che calcolava un cooldown variabile
-    in base al nome del dispositivo audio (es. headphones vs speaker).
-    Tale euristica è stata rimossa: il gate _tts_playing è il solo meccanismo
-    di regolazione della transizione IDLE→CATTURA.
+    Before US-166 there was logic that computed a variable cooldown
+    based on the audio device name (e.g. headphones vs speaker).
+    That heuristic was removed: the _tts_playing gate is the only mechanism
+    regulating the IDLE->CATTURA transition.
     """
     source = inspect.getsource(VoiceStateMachine)
 
     assert "_headphones_kw" not in source, (
-        "L'attributo _headphones_kw (euristica device-name) non deve essere presente"
+        "The _headphones_kw attribute (device-name heuristic) must not be present"
     )
     assert "_has_headphones" not in source, (
-        "L'attributo _has_headphones (euristica device-name) non deve essere presente"
+        "The _has_headphones attribute (device-name heuristic) must not be present"
     )

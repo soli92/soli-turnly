@@ -1,10 +1,10 @@
-"""voice/tts/piper_tts.py — wrapper piper-tts (voci neurali italiane locali).
+"""voice/tts/piper_tts.py — piper-tts wrapper (local Italian neural voices).
 
-Il modulo e' importabile senza piper-tts installato: il pacchetto viene
-importato lazily all'interno di __init__ per evitare ImportError su ambienti
-senza extras[voice].
+The module is importable without piper-tts installed: the package is
+imported lazily inside __init__ to avoid ImportError on environments
+without extras[voice].
 
-Uso asincrono raccomandato (da state_machine / router):
+Recommended async usage (from state_machine / router):
     audio: np.ndarray = await asyncio.to_thread(tts.synthesize, text)
 """
 from __future__ import annotations
@@ -18,56 +18,69 @@ import numpy as np
 from voice.tts.base import TTSBase
 
 
+def import_piper():
+    """Return the piper module: 'piper_tts' (piper-tts >= 1.9) or the legacy 'piper'.
+
+    piper-tts 1.9 renamed the package; 'import piper' still works with a
+    DeprecationWarning and will stop working in piper 2.0.
+    """
+    try:
+        import piper_tts
+        return piper_tts
+    except ImportError:
+        import piper
+        return piper
+
+
 _DOWNLOAD_HINT = (
-    "Scarica il modello piper-tts italiano da:\n"
+    "Download the Italian piper-tts model from:\n"
     "  https://huggingface.co/rhasspy/piper-voices/tree/main/it/it_IT\n"
-    "Esempio (modello riccardo medium):\n"
+    "Example (paola medium model):\n"
     "  wget https://huggingface.co/rhasspy/piper-voices/resolve/main/"
-    "it/it_IT/riccardo/medium/it_IT-riccardo-medium.onnx\n"
+    "it/it_IT/paola/medium/it_IT-paola-medium.onnx\n"
     "  wget https://huggingface.co/rhasspy/piper-voices/resolve/main/"
-    "it/it_IT/riccardo/medium/it_IT-riccardo-medium.onnx.json\n"
-    "Poi instanzia:\n"
-    "  PiperTTS(voice='it_IT-riccardo-medium', model_dir='<directory>')\n"
-    "oppure imposta la variabile d'ambiente PIPER_MODEL_DIR."
+    "it/it_IT/paola/medium/it_IT-paola-medium.onnx.json\n"
+    "Then write the voice and folder in .env.voice-local at the root of the factory\n"
+    "(PIPER_VOICE, PIPER_MODEL_DIR; template in .env.voice-local.example)."
 )
 
 
 class PiperTTS(TTSBase):
-    """TTS italiano locale via piper-tts (modelli ONNX neurali).
+    """Local Italian TTS via piper-tts (neural ONNX models).
 
-    Implementa TTSBase restituendo audio PCM float32 mono normalizzato.
-    piper-tts genera internamente PCM int16; la conversione a float32 avviene
+    Implements TTSBase returning normalized mono PCM float32 audio.
+    piper-tts generates PCM int16 internally; conversion to float32 happens
     in synthesize().
 
     Args:
-        voice: Nome del modello vocale (senza estensione '.onnx').
-               Default: 'it_IT-riccardo-medium'.
-        model_dir: Directory che contiene <voice>.onnx (e <voice>.onnx.json).
-                   Se None, usa la variabile d'ambiente PIPER_MODEL_DIR;
-                   se nemmeno quella e' impostata, usa la directory corrente.
+        voice: Voice model name (without '.onnx' extension).
+               Default: 'it_IT-paola-medium'.
+        model_dir: Directory containing <voice>.onnx (and <voice>.onnx.json).
+                   If None, uses the PIPER_MODEL_DIR environment variable;
+                   if that is also unset, uses the current directory.
 
     Raises:
-        ImportError: se il pacchetto piper-tts non e' installato.
-        FileNotFoundError: se il file .onnx non e' trovato in model_dir.
+        ImportError: if the piper-tts package is not installed.
+        FileNotFoundError: if the .onnx file is not found in model_dir.
 
-    Uso asincrono raccomandato:
+    Recommended async usage:
         audio: np.ndarray = await asyncio.to_thread(tts.synthesize, text)
     """
 
     def __init__(
         self,
-        voice: str = "it_IT-riccardo-medium",
+        voice: str = "it_IT-paola-medium",
         model_dir: Optional[str] = None,
     ) -> None:
-        # Lazy import — non a livello modulo per evitare ImportError su ambienti
-        # senza extras[voice]. Sollevata con messaggio chiaro se mancante.
+        # Lazy import — not at module level to avoid ImportError on environments
+        # without extras[voice]. Raised with a clear message if missing.
         try:
-            import piper  # noqa: F401 — verifica presenza pacchetto
+            import_piper()  # verify package presence
         except ImportError as exc:
             raise ImportError(
-                "Il pacchetto piper-tts non e' installato.\n"
-                "Installa con: pip install 'soli-multi-agents-factory[voice]'\n"
-                "o direttamente: pip install piper-tts"
+                "The piper-tts package is not installed.\n"
+                "Install with: pip install 'soli-multi-agents-factory[voice]'\n"
+                "or directly: pip install piper-tts"
             ) from exc
 
         self._voice_name = voice
@@ -77,44 +90,44 @@ class PiperTTS(TTSBase):
         self._piper_voice = self._load_voice()
 
     def _load_voice(self):
-        """Carica il modello dal disco via piper.PiperVoice.load().
+        """Load the model from disk via piper.PiperVoice.load().
 
         Raises:
-            FileNotFoundError: con hint di download se il file .onnx manca.
+            FileNotFoundError: with download hint if the .onnx file is missing.
         """
-        import piper
+        piper = import_piper()
 
         model_path = self._model_dir / f"{self._voice_name}.onnx"
         if not model_path.exists():
             raise FileNotFoundError(
-                f"Modello piper-tts non trovato: {model_path}\n"
+                f"piper-tts model not found: {model_path}\n"
                 f"{_DOWNLOAD_HINT}"
             )
         return piper.PiperVoice.load(str(model_path))
 
     def synthesize(self, text: str) -> np.ndarray:
-        """Sintetizza *text* in audio PCM float32 mono normalizzato.
+        """Synthesize *text* into normalized mono PCM float32 audio.
 
-        Metodo sincrono e CPU-bound. Chiamarlo sempre in un thread separato:
+        Synchronous CPU-bound method. Always call from a separate thread:
             audio = await asyncio.to_thread(tts.synthesize, text)
 
-        Per ridurre la latenza percepita, passare singole frasi estratte con
+        To reduce perceived latency, pass individual sentences extracted with
         voice.tts.sentence_splitter.split_into_sentences(full_text).
 
         Args:
-            text: Testo da sintetizzare (idealmente una singola frase).
+            text: Text to synthesize (ideally a single sentence).
 
         Returns:
-            np.ndarray float32 mono normalizzato in [-1.0, 1.0].
-            Array vuoto (shape (0,)) se la sintesi non produce output.
+            np.ndarray float32 mono normalized to [-1.0, 1.0].
+            Empty array (shape (0,)) if synthesis produces no output.
         """
         # piper >= 1.4: PiperVoice.synthesize() → Iterable[AudioChunk]
         # AudioChunk.audio_int16_bytes = PCM int16 LE mono
-        # AudioChunk.sample_rate = effettivo (tipicamente 22050 Hz)
+        # AudioChunk.sample_rate = actual rate (typically 22050 Hz)
         raw_chunks: list[bytes] = []
         for chunk in self._piper_voice.synthesize(text):
             raw_chunks.append(chunk.audio_int16_bytes)
-            self._sample_rate = chunk.sample_rate  # esposto come attributo
+            self._sample_rate = chunk.sample_rate  # exposed as attribute
 
         raw_bytes = b"".join(raw_chunks)
         if not raw_bytes:
@@ -125,5 +138,5 @@ class PiperTTS(TTSBase):
 
     @property
     def sample_rate(self) -> int:
-        """Sample rate effettivo del modello (impostato dopo il primo synthesize)."""
+        """Effective model sample rate (set after first synthesize)."""
         return getattr(self, "_sample_rate", 22050)

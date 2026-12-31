@@ -1,46 +1,46 @@
 #!/usr/bin/env bash
 # =============================================================================
-# a11y-scan.sh — tool deterministico run_a11y_scan (EP-007, US-025, TSK-034)
+# a11y-scan.sh — deterministic tool run_a11y_scan (EP-007, US-025, TSK-034)
 # =============================================================================
 #
-# Parte della capability Accessibility Testing (EP-007), istanza del pattern
-# [[thin-agents-fat-skills-refactor]]: questo è il TOOL (logica deterministica, no LLM).
-# La skill `accessibility-testing-protocol` (US-024) e l'agente `a11y-specialist`
-# (US-026) lo richiamano per nome — questo file NON ragiona e NON dichiara
-# conformità: emette solo JSON puro su stdout.
+# Part of the Accessibility Testing capability (EP-007), instance of the pattern
+# [[thin-agents-fat-skills-refactor]]: this is the TOOL (deterministic logic, no LLM).
+# The skill `accessibility-testing-protocol` (US-024) and agent `a11y-specialist`
+# (US-026) invoke it by name — this file does NOT reason and does NOT declare
+# conformance: it only emits pure JSON on stdout.
 #
-# PATTERN.md §3 — operazione opzionale «Accessibility Scan».
+# PATTERN.md §3 — optional «Accessibility Scan» operation.
 # Wiki: wiki/concepts/accessibility-testing-capability.md  [[accessibility-testing-capability]]
 # Runbook setup: wiki/runbooks/accessibility-testing-runbook.md §Setup dipendenze
-# ADR: ADR-014 (3 modalità d'uso, no owner unico), ADR-016 §G (regola di neutralità),
-#      ADR-008 (Playwright via Bash, no MCP — riusa l'install di EP-005).
+# ADR: ADR-014 (3 usage modes, no single owner), ADR-016 §G (neutrality rule),
+#      ADR-008 (Playwright via Bash, no MCP — reuses EP-005 install).
 #
-# Formato implementativo: Bash (zero-setup, preferito) che pilota Playwright +
-# axe-playwright via uno snippet Node inline. Opzione alternativa documentata:
-# un equivalente `.claude/tools/a11y-scan.ts` con lo stesso contratto CLI/JSON
-# può sostituire questo file in host già TypeScript-first (la logica è identica;
-# la scelta del formato è a discrezione del progetto host — ADR-014 §Conseguenze).
+# Implementation format: Bash (zero-setup, preferred) driving Playwright +
+# axe-playwright via an inline Node snippet. Documented alternative:
+# an equivalent `.claude/tools/a11y-scan.ts` with the same CLI/JSON contract
+# can replace this file in TypeScript-first hosts (logic is identical;
+# format choice is at the host project's discretion — ADR-014 §Consequences).
 #
 # -----------------------------------------------------------------------------
-# CONTRATTO INPUT (CLI)
-#   --target <string>            URL http/https | percorso file build | dir di build
+# INPUT CONTRACT (CLI)
+#   --target <string>            URL http/https | build file path | build directory
 #   --standard <string>          default "wcag22aa"
-#   --include-interactive        flag booleano, default false (check tastiera/focus/reflow)
+#   --include-interactive        boolean flag, default false (keyboard/focus/reflow checks)
 #
-# CONTRATTO OUTPUT (stdout, JSON puro)
+# OUTPUT CONTRACT (stdout, pure JSON)
 #   { target, standard, summary{critical,major,minor,manual_checks},
 #     automated_findings[{id,severity,wcag,location,description,suggested_fix}],
 #     manual_checks[{wcag,item,status}], positive_findings[] }
 #
 # EXIT CODES
-#   0  scan completata (anche con findings a11y: i findings non sono errori tecnici)
-#   1  errore tecnico (prerequisito mancante, target non raggiungibile, ecc.)
+#   0  scan completed (even with a11y findings: findings are not technical errors)
+#   1  technical error (missing prerequisite, unreachable target, etc.)
 # =============================================================================
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# 1. Parsing argomenti CLI
+# 1. CLI argument parsing
 # ---------------------------------------------------------------------------
 TARGET=""
 STANDARD="wcag22aa"
@@ -66,26 +66,26 @@ if [[ -z "$TARGET" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Check prerequisiti — fail-loud, nessun degrado silenzioso (ADR-008 §Rationale 5)
+# 2. Prerequisite check — fail-loud, no silent degradation (ADR-008 §Rationale 5)
 # ---------------------------------------------------------------------------
 if ! npx playwright --version >/dev/null 2>&1; then
   echo "Tool run_a11y_scan richiede Playwright + axe-playwright. Eseguire: npm i -D @playwright/test axe-playwright && npx playwright install chromium. Vedi wiki/runbooks/accessibility-testing-runbook.md §Setup dipendenze." >&2
   exit 1
 fi
 
-# axe-playwright deve essere risolvibile da node_modules (fail-loud separato)
+# axe-playwright must be resolvable from node_modules (separate fail-loud)
 if ! node -e "require.resolve('axe-playwright')" >/dev/null 2>&1; then
   echo "Tool run_a11y_scan richiede Playwright + axe-playwright. Eseguire: npm i -D @playwright/test axe-playwright && npx playwright install chromium. Vedi wiki/runbooks/accessibility-testing-runbook.md §Setup dipendenze." >&2
   exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Esecuzione scan via Playwright + axe-playwright (snippet Node inline)
-#    Configurazione axe: runOnly tag = ["wcag2a","wcag2aa","wcag21aa","wcag22aa"]
-#    Mappa l'output axe → schema standard JSON di US-025.
-#    Invariante (ADR-016 §G): manual_checks MAI vuoto → default injection di
+# 3. Run scan via Playwright + axe-playwright (inline Node snippet)
+#    axe config: runOnly tag = ["wcag2a","wcag2aa","wcag21a","wcag21aa","wcag22aa"] (WCAG set of factory.config.yaml a11y:; best-practice not yet run here)
+#    Maps axe output → US-025 standard JSON schema.
+#    Invariant (ADR-016 §G): manual_checks NEVER empty → default injection of
 #    { wcag:"1.3.1", item:"Verify semantic structure end-to-end", status:"to_verify" }.
-#    Il tool NON dichiara conformità: nessuna stringa "compliant"/"conforme" nell'output.
+#    The tool does NOT declare conformance: no "compliant"/"conforme" string in output.
 # ---------------------------------------------------------------------------
 TARGET="$TARGET" STANDARD="$STANDARD" INCLUDE_INTERACTIVE="$INCLUDE_INTERACTIVE" node <<'NODE'
 const { chromium } = require('playwright');
@@ -95,15 +95,15 @@ const target = process.env.TARGET;
 const standard = process.env.STANDARD || 'wcag22aa';
 const includeInteractive = process.env.INCLUDE_INTERACTIVE === 'true';
 
-// Normalizza il target → URL navigabile da Playwright.
-// URL http/https → as-is; path file/dir locale → file:// (l'host risolve la build).
+// Normalize target → URL navigable by Playwright.
+// http/https URL → as-is; local file/dir path → file:// (host resolves the build).
 function toUrl(t) {
   if (/^https?:\/\//i.test(t)) return t;
   const path = require('path');
   return 'file://' + path.resolve(t);
 }
 
-// axe severity (impact) → tassonomia Critical/Major/Minor di US-025/US-024.
+// axe severity (impact) → Critical/Major/Minor taxonomy per US-025/US-024.
 function mapSeverity(impact) {
   switch (impact) {
     case 'critical': return 'Critical';
@@ -123,7 +123,7 @@ function mapSeverity(impact) {
     await injectAxe(page);
 
     const axeOptions = {
-      axeOptions: { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'] } },
+      axeOptions: { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } },
     };
     const violations = await getViolations(page, undefined, axeOptions);
 
@@ -148,7 +148,7 @@ function mapSeverity(impact) {
       }
     }
 
-    // Manual checks: criteri WCAG 2.2 AA non automatizzabili.
+    // Manual checks: WCAG 2.2 AA criteria not automatable.
     const manual_checks = [
       { wcag: '1.3.1', item: 'Verify semantic structure end-to-end', status: 'to_verify' },
       { wcag: '1.4.3', item: 'Verify color is not the only means of conveying information', status: 'to_verify' },
@@ -160,7 +160,7 @@ function mapSeverity(impact) {
         { wcag: '1.4.10', item: 'Verify content reflows without loss at 320px width', status: 'to_verify' },
       );
     }
-    // Invariante ADR-016 §G: manual_checks mai vuoto.
+    // Invariant ADR-016 §G: manual_checks never empty.
     if (manual_checks.length === 0) {
       manual_checks.push({ wcag: '1.3.1', item: 'Verify semantic structure end-to-end', status: 'to_verify' });
     }

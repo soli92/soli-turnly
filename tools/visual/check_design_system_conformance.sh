@@ -1,59 +1,83 @@
 #!/usr/bin/env bash
 # =============================================================================
-# check_design_system_conformance.sh — tool deterministico check_design_system_conformance
+# check_design_system_conformance.sh — deterministic tool check_design_system_conformance
+
 #                                      (EP-008, ADR-063 §D)
 # =============================================================================
 #
-# Parte della capability UX/UI Review (EP-008), allineata al pattern
-# [[thin-agents-fat-skills-refactor]]: questo è il TOOL (logica deterministica, no LLM).
-# La skill `design-system-conformance-check` e l'agente `ux-ui-reviewer` lo richiamano
-# per verificare la conformità al design system — questo file NON giudica le scelte:
+# Part of the UX/UI Review capability (EP-008), aligned to the pattern
+
+# [[thin-agents-fat-skills-refactor]]: this is the TOOL (deterministic logic, no LLM).
+
+# The `design-system-conformance-check` skill and the `ux-ui-reviewer` agent call it
+
+# to verify compliance with the design system — this file does NOT judge the choices:
+
 # confronta artefatti reali e riporta JSON puro.
 #
-# Backing eseguibile per il tool `check_design_system_conformance` dichiarato in
-# `ux-ui-reviewer.md`. Risolve la root cause #1 di ADR-063 §Contesto (tool_uses: 0).
-# Fail-loud su dipendenze mancanti: nessun degrado silenzioso (ADR-063 §A).
+# Backing executable for the `check_design_system_conformance` tool declared in
+
+# `ux-ui-reviewer.md`. Fixes root cause #1 of ADR-063 §Context (tool_uses: 0).
+
+# Fail-loud on missing dependencies: no silent degradation (ADR-063 §A).
+
 #
-# Tecnica: apre il --target via Playwright, verifica che i token dichiarati nel file
+# Technique: Open the --target via Playwright, verify that the tokens declared in the file
+
 # --tokens (output di extract_design_tokens.sh) siano effettivamente presenti e
-# correttamente valorizzati nel DOM computato. Conta anche variabili hardcoded
-# (colori esadecimali, px espliciti non tramite token) come segnale di non-conformità.
+# correctly valorized in the computed DOM. It also counts hardcoded variables
+
+# (hexadecimal colors, explicit px not via token) as a non-compliance signal.
+
 #
-# IMPORTANTE (ADR-063 §A): se i file di token di riferimento NON sono disponibili,
-# il tool emette `conformance: "to_verify"` documentato anziché fabbricare un verdetto.
-# Questo è l'unico caso di output non-fallito senza dati completi: è intenzionale e
-# documentato per evitare la fabbricazione (ADR-063 §B evidence-provenance).
+# IMPORTANT (ADR-063 §A): If the reference token files are NOT available,
+
+# the tool outputs documented `conformance: "to_verify"` rather than fabricating a verdict.
+
+# This is the only case of non-failed output without complete data: it is intentional and
+
+# documented to avoid manufacturing (ADR-063 §B evidence-provenance).
+
 #
 # ADR refs: ADR-063 §D (backing eseguibile), ADR-063 §A (fail-loud),
 #           ADR-063 §B (evidence-provenance), ADR-008 (Playwright via Bash, no MCP).
 # Wiki: wiki/concepts/ux-ui-review-capability.md  [[ux-ui-review-capability]]
 #
 # -----------------------------------------------------------------------------
-# CONTRATTO INPUT (CLI)
-#   --target <string>   URL http/https della pagina da verificare
-#   --tokens <file>     file JSON dei token di riferimento (output di extract_design_tokens.sh)
-#                       Se non fornito o non esistente → conformance: "to_verify" (NON exit 1)
+# INPUT CONTRACT (CLI)
+
+#   --target <string> http/https URL of the page to check
+
+#   --tokens <file>     JSON file of the reference tokens (output of extract_design_tokens.sh)
+#                       If not provided or non-existent → conformance: "to_verify" (NOT exit 1)
+
 #
-# CONTRATTO OUTPUT (stdout, JSON puro)
-#   Caso token disponibili:
+# OUTPUT CONTRACT (stdout, pure JSON)
+
+#   Token case available:
+
 #     { target, tokens_file, conformance: "pass"|"fail", conformance_score,
 #       threshold, tokens_checked, tokens_present, tokens_missing:[],
 #       hardcoded_values_found: N, violations:[{type, property, found, expected}],
 #       note }
-#   Caso token NON disponibili:
+#   Token case NOT available:
+
 #     { target, tokens_file: null, conformance: "to_verify",
-#       note: "Token di riferimento non disponibili. Verificare manualmente (ADR-063 §B)." }
+#       note: "Reference tokens not available. Please check manually (ADR-063 §B)." }
+
 #
 # EXIT CODES
-#   0  controllo completato (pass o to_verify) oppure fallito ma eseguito correttamente
-#   1  errore tecnico (prerequisito mancante, target non raggiungibile, errore JS, ecc.)
-#      NON exit 1 su conformance: "fail" — la non-conformità è un risultato, non un errore
+#   0  check completed (pass or to_verify) or failed but executed correctly
+#   1 technical error (missing prerequisite, unreachable target, JS error, etc.)
+
+#      NOT exit 1 on conformance: "fail" — non-conformance is a result, not an error
+
 # =============================================================================
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# 1. Parsing argomenti CLI
+# 1. CLI argument parsing
 # ---------------------------------------------------------------------------
 TARGET=""
 TOKENS_FILE=""
@@ -75,9 +99,11 @@ if [[ -z "$TARGET" ]]; then
   exit 1
 fi
 
-# TOKENS_FILE non obbligatorio: se assente o non esistente → to_verify (ADR-063 §B)
+# TOKENS_FILE not mandatory: if absent or non-existent → to_verify (ADR-063 §B)
+
 if [[ -z "$TOKENS_FILE" ]] || [[ ! -f "$TOKENS_FILE" ]]; then
-  # Emetti to_verify documentato (NON fabbricare un verdetto — ADR-063 §A)
+  # Issue documented to_verify (DO NOT fabricate a verdict — ADR-063 §A)
+
   TOKENS_DISPLAY="${TOKENS_FILE:-<non fornito>}"
   TARGET="$TARGET" TOKENS_DISPLAY="$TOKENS_DISPLAY" node -e "
     const result = {
@@ -93,7 +119,8 @@ if [[ -z "$TOKENS_FILE" ]] || [[ ! -f "$TOKENS_FILE" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Check prerequisiti — fail-loud, nessun degrado silenzioso (ADR-063 §A+§D)
+# 2. Check prerequisites — fail-loud, no silent degradation (ADR-063 §A+§D)
+
 # ---------------------------------------------------------------------------
 if ! command -v node &>/dev/null; then
   echo "Tool check_design_system_conformance richiede Node.js: non trovato." >&2
@@ -110,10 +137,13 @@ fi
 
 # ---------------------------------------------------------------------------
 # 3. Conformance check via Playwright (snippet Node inline)
-#    Carica i token di riferimento dal file --tokens (output extract_design_tokens.sh).
-#    Nel DOM computato, verifica:
-#    a) Ogni token DS del file di riferimento è presente come CSS custom property.
-#    b) Conta i valori hardcoded rilevati nel DOM (colori hex, px assoluti non-zero).
+#    Load reference tokens from the --tokens file (extract_design_tokens.sh output).
+
+#    In the computed DOM, check:
+
+#    a) Each DS token of the reference file is present as a CSS custom property.
+
+#    b) Count hardcoded values detected in the DOM (hex colors, non-zero absolute px).
 #    Soglia conformance: DS_CONFORMANCE_THRESHOLD (default 0.8, env configurabile).
 # ---------------------------------------------------------------------------
 TARGET="$TARGET" TOKENS_FILE="$TOKENS_FILE" node <<'NODE'
@@ -143,7 +173,7 @@ const refTokens = refData.tokens || {};
 const tokenNames = Object.keys(refTokens);
 
 if (tokenNames.length === 0) {
-  // Nessun token DS nel file di riferimento → to_verify documentato
+  // No DS token in the reference file → documented to_verify
   const result = {
     target,
     tokens_file: tokensFile,
@@ -163,7 +193,7 @@ if (tokenNames.length === 0) {
     const page = await context.newPage();
     await page.goto(toUrl(target), { waitUntil: 'load', timeout: 30000 });
 
-    // Verifica la presenza dei token di riferimento nel DOM computato
+    // Check the presence of the reference tokens in the computed DOM
     const domCheck = await page.evaluate((tokenNames) => {
       const computed = getComputedStyle(document.documentElement);
       const results = {};
@@ -190,12 +220,12 @@ if (tokenNames.length === 0) {
         });
       } else {
         tokensPresent.push(name);
-        // Nota: non confrontiamo i valori esatti (i valori possono variare per tema/override)
-        // — la presenza nel DOM è il criterio di conformità primario.
+        // Note: we do not compare exact values (values may vary by theme/override)
+        // — presence in the DOM is the primary conformance criterion.
       }
     }
 
-    // Conta valori hardcoded nel body del DOM (segnale di non-conformità)
+    // Count hardcoded values in the DOM body (non-conformance signal)
     const hardcodedCount = await page.evaluate(() => {
       const allElements = document.querySelectorAll('*');
       let count = 0;
@@ -231,7 +261,7 @@ if (tokenNames.length === 0) {
 
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     await browser.close();
-    // Exit 0 sia su pass sia su fail: la non-conformità è un risultato, non un errore.
+    // Exit 0 on both pass and fail: non-conformance is a result, not an error.
     process.exit(0);
   } catch (err) {
     if (browser) { try { await browser.close(); } catch (_) {} }

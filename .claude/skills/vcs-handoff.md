@@ -103,6 +103,26 @@ chiedi conferma umana prima di procedere col bump. Read-only fino alla conferma 
 3. Se non lo è → solo annota `commit: n/a` nel log.
 4. **Nessuna operazione VCS**. La factory non sa cosa coordinare.
 
+## Pre-push: verifica commit kanban (obbligatorio)
+
+Prima di qualsiasi `git push` (bump di un submodule incluso):
+
+```bash
+git status --porcelain management/kanban/
+```
+
+Se produce output (file modificati o non tracciati in `management/kanban/`), prima il commit
+atomico del kanban, poi il push:
+
+```bash
+git add management/kanban/
+git commit -m "chore(kanban): wave-close atomic commit — <EP-ID>"
+```
+
+**Motivazione**: con il kanban non committato il DAG del run successivo, ricostruito dal
+filesystem (R.S6), ripropone lavoro fatto o ignora dipendenze risolte. Procedura completa e gate
+umano: `.claude/skills/tpm-wave-close.md` Check (d).
+
 ## Fase 3 — `.factory-lock` (solo se `commit_coupling: pin`)
 
 File al root del factory repo. Append-only.
@@ -160,6 +180,7 @@ Append a `wiki/log.md` (la stessa entry di `dev-handoff`, ma estesa con info VCS
 - **Mai modificare `.factory-lock`** fuori da questa skill.
 - **Mai cambiare branch** nel factory repo (`git checkout <other-branch>`): l'utente decide su quale branch del factory si trova prima di invocare il dev-agent.
 - **Mai cambiare branch** in `code_path` per modi `sibling`/`external`: l'utente è responsabile dello stato del repo esterno.
+- **Push su branch protetti**: se il branch corrente è `main`/`master` (o coincide con il default branch rilevato da `git remote show origin | grep "HEAD branch"`) E la factory usa `vcs.branch_strategy: per-tsk` o `per-sprint`, stampare avviso: «Branch protetto rilevato — preferire branch feature + PR invece di push diretto per evitare CI bypass». Non bloccare, ma richiedere conferma esplicita dell'utente prima del push.
 
 ## Errori comuni
 

@@ -1,6 +1,6 @@
 ---
 name: art-director-coordination-protocol
-description: Skill 5-fasi per il coordinamento centralizzato del tema (EP-019). Produce DSL intermedia `art_director_spec` (colori, tipografia, spaziatura, gerarchia, varianti) che vincola i generatori FE prima della produzione. Art-director single-writer, fe-dev read-only sul tema (R.D1). No-op a `design_intelligence.enabled: false`. ADR-068.
+description: Skill 5-fasi per il coordinamento centralizzato del tema. Produce DSL art_director_spec (colori, tipografia, spaziatura, gerarchia, varianti) che vincola i generatori FE. Art-director single-writer, fe-dev read-only sul tema. No-op se design_intelligence.enabled false.
 ---
 # Protocollo Art-Director Coordination — DSL intermedia e coordinamento tema centralizzato
 
@@ -19,8 +19,8 @@ Il fe-dev e i generatori sono **read-only** sul tema. La DSL (`art_director_spec
 l'**unico canale autorizzato** tra art-director e fe-dev per le istruzioni stilistiche —
 nessun canale laterale, nessuno stile inline al di fuori della DSL. Bypass = violazione R.D1.
 
-Riferimenti: [`ADR-068`](../../design_&_architecture/decisions/ADR-068.md) (forma skill,
-single-writer, contratto DSL, no-op), [`ADR-071`](../../design_&_architecture/decisions/ADR-071.md)
+Riferimenti: `ADR-068` (forma skill,
+single-writer, contratto DSL, no-op), `ADR-071`
 (schema config `design_intelligence:`, R.D1 in PATTERN §24).
 Wiki: [[art-director-coordination]], [[llm-generator-separation]].
 

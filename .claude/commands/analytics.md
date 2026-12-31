@@ -57,6 +57,11 @@ stima il futuro**: per forecast usa `/estimate` (`estimation-analyst`, EP-010).
    cost_time_report`) rispettando le 4 invarianti (split umano/agentico, `rate_basis` esplicito,
    percentili non medie, drift prezzi notato).
 5. Mostra in chat il verdict/summary (cost_total, split, p50/p85/p95, bottleneck).
+6. **Soglie di costo** (skill `cost-alert-protocol`, solo lettura): se
+   `analytics.cost_alert.enabled: true`, aggiungi in coda una sezione «Soglie di costo» con
+   l'output integrale di `python3 tools/analytics/cost_alert.py check --period all`. È il
+   costo dell'operatore su questa macchina, dai transcript: può differire dal `cost_total`
+   del report, che legge l'event store. Errore o flag spento → sezione omessa, mai ABORT.
 
 ## Storage
 

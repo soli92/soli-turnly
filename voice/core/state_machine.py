@@ -1,25 +1,26 @@
 """
-voice/core/state_machine.py — FSM principale: ciclo push-to-talk Fase 1/3.
+voice/core/state_machine.py — Main FSM: Phase 1/3 push-to-talk cycle.
 
-5 stati: IDLE → CATTURA → TRASCRIZIONE → ELABORAZIONE → PARLATO → IDLE
-         (Fase 3, US-144 AC2d) PARLATO → CATTURA su barge-in confermato.
-Ogni transizione viene registrata in log (US-143 AC2).
+5 states: IDLE → CATTURA → TRASCRIZIONE → ELABORAZIONE → PARLATO → IDLE
+         (Phase 3, US-144 AC2d) PARLATO → CATTURA on confirmed barge-in.
+Every transition is logged (US-143 AC2).
 
-In Fase 1 la cattura termina al rilascio del tasto INVIO (sequenziale,
-nessun endpointing automatico e nessun barge-in — rimandati a US-144).
+In Phase 1 capture ends on INVIO key release (sequential,
+no automatic endpointing and no barge-in — deferred to US-144).
 
-In Fase 3 (barge_in.enabled = true) lo stato PARLATO lancia due task
-asyncio concorrenti: playback_task (TTS) e detector_task (BargeinDetector).
-Alla conferma di barge-in: cancel_turn() + transizione PARLATO → CATTURA.
+In Phase 3 (barge_in.enabled = true) the PARLATO state launches two
+concurrent asyncio tasks: playback_task (TTS) and detector_task (BargeinDetector).
+On barge-in confirmation: cancel_turn() + PARLATO → CATTURA transition.
 
-Gerarchia dei tipi:
-  VoiceState          — enum dei 5 stati
-  VoiceStateMachine   — FSM con iniezione dipendenze nel costruttore
-  VoiceFSM            — alias (compatibilita' orchestrator spec)
+Type hierarchy:
+  VoiceState          — enum of the 5 states
+  VoiceStateMachine   — FSM with constructor dependency injection
+  VoiceFSM            — alias (orchestrator spec compatibility)
 """
 from __future__ import annotations
 
 import asyncio
+import threading
 import logging
 import queue as _queue_module
 import time
@@ -32,15 +33,15 @@ from voice.core.session import VoiceSessionManager
 from voice.core.side_channel import atomic_write_json, STATE_FILE, INBOX, SCHEMA_VERSION
 from voice.runtime.factory_runtime import Acknowledgment, Done, Error, SpokenSummary
 
-# levenshtein: importato da voice.vad.wake_word (TSK-336).
-# Se il simbolo non e' ancora disponibile (TSK-336 non ancora eseguito),
-# si usa l'implementazione inline di fallback.
+# levenshtein: imported from voice.vad.wake_word (TSK-336).
+# If the symbol is not yet available (TSK-336 not yet executed),
+# use the inline fallback implementation.
 try:
     from voice.vad.wake_word import levenshtein  # type: ignore[attr-defined]
 except ImportError:
 
     def levenshtein(s1: str, s2: str) -> int:  # type: ignore[misc]
-        """Levenshtein distance (fallback inline — sostituita da TSK-336)."""
+        """Levenshtein distance (inline fallback — replaced by TSK-336)."""
         if len(s1) < len(s2):
             s1, s2 = s2, s1
         if not s2:
@@ -67,38 +68,40 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Intervallo (secondi) del check di liveness durante il loop CATTURA (TSK-396).
-# Valore conservativo: garantisce rilevamento entro consumer_alive_ttl_s (10s) + 5s
-# nel worst case, senza overhead significativo sul loop VAD.
-_CATTURA_LIVENESS_INTERVAL_S: float = 5.0
+# Interval (seconds) for liveness check during the CATTURA loop (TSK-396).
+# Conservative value: ensures detection within consumer_alive_ttl_s (10s) + 5s
+# in the worst case, without significant overhead on the VAD loop.
+_CAPTURE_LIVENESS_INTERVAL_S: float = 5.0
 
 
 # ---------------------------------------------------------------------------
-# Enum stati FSM (US-143 AC2)
+# FSM state enum (US-143 AC2)
 # ---------------------------------------------------------------------------
 
 class VoiceState(Enum):
-    """Cinque stati del ciclo push-to-talk (US-143 AC2)."""
+    """Five states of the push-to-talk cycle (US-143 AC2)."""
     IDLE = "IDLE"
-    CATTURA = "CATTURA"
-    TRASCRIZIONE = "TRASCRIZIONE"
-    ELABORAZIONE = "ELABORAZIONE"
-    PARLATO = "PARLATO"
+    # Member names are English; the values are the state names used in logs,
+    # the state file and the documentation, so they stay as they are.
+    CAPTURE = "CATTURA"
+    TRANSCRIPTION = "TRASCRIZIONE"
+    PROCESSING = "ELABORAZIONE"
+    SPEAKING = "PARLATO"
 
 
 # ---------------------------------------------------------------------------
-# Helper: svuota queue frame audio e restituisce PCM int16 bytes
+# Helper: drain audio frame queue and return PCM int16 bytes
 # ---------------------------------------------------------------------------
 
 def _drain_queue(q: "_queue_module.Queue") -> bytes:
-    """Drena tutti i frame float32 dalla AudioCapture.queue.
+    """Drain all float32 frames from AudioCapture.queue.
 
-    Ogni frame nella queue e' un numpy array float32 di shape (blocksize, channels).
-    Li concatena lungo l'asse 0, prende il primo canale (mono) e converte in
-    PCM int16 little-endian — formato atteso da BaseSTT.transcribe.
+    Each frame in the queue is a numpy float32 array of shape (blocksize, channels).
+    Concatenates along axis 0, takes the first channel (mono) and converts to
+    PCM int16 little-endian — format expected by BaseSTT.transcribe.
 
     Returns:
-        Bytes audio PCM int16. Bytes vuoti se la queue e' gia' vuota.
+        PCM int16 audio bytes. Empty bytes if the queue is already empty.
     """
     frames = []
     while True:
@@ -112,7 +115,7 @@ def _drain_queue(q: "_queue_module.Queue") -> bytes:
         return b""
 
     audio = np.concatenate(frames, axis=0)
-    # Flatten to mono: prende il primo canale se multi-canale
+    # Flatten to mono: take the first channel if multi-channel
     if audio.ndim > 1:
         audio = audio[:, 0]
     # float32 [-1.0, 1.0] → int16 [-32768, 32767]
@@ -126,23 +129,23 @@ def _drain_queue(q: "_queue_module.Queue") -> bytes:
 
 class VoiceStateMachine:
     """
-    FSM push-to-talk Fase 1: ciclo sequenziale
+    Phase 1 push-to-talk FSM: sequential cycle
     IDLE → CATTURA → TRASCRIZIONE → ELABORAZIONE → PARLATO → IDLE.
 
-    Tutte le dipendenze sono iniettate nel costruttore; run_once() esegue
-    un turno completo usando i componenti memorizzati. run_loop() chiama
-    run_once() in loop fino a KeyboardInterrupt.
+    All dependencies are injected in the constructor; run_once() runs
+    one full turn using stored components. run_loop() calls
+    run_once() in a loop until KeyboardInterrupt.
 
-    Compatibilita' DoD (US-143 AC2):
-      - Attributo ``state`` di tipo str: ritorna il nome stringa dello stato
-        corrente ('IDLE', 'CATTURA', 'TRASCRIZIONE', 'ELABORAZIONE', 'PARLATO').
-      - run_turn(capture, stt, runtime, router, tts, playback, config) — firma
-        DoD; wrapper che sovrascrive temporaneamente le dipendenze e chiama
+    DoD compatibility (US-143 AC2):
+      - ``state`` attribute of type str: returns the string name of the
+        current state ('IDLE', 'CATTURA', 'TRASCRIZIONE', 'ELABORAZIONE', 'PARLATO').
+      - run_turn(capture, stt, runtime, router, tts, playback, config) — DoD
+        signature; wrapper that temporarily overrides dependencies and calls
         run_once().
 
-    Nota barge-in (Fase 3, TSK-300):
-      _cancellation_requested e' un asyncio.Event impostabile dall'esterno per
-      segnalare un barge-in. In Fase 1 non viene mai impostato (CancelToken no-op).
+    Barge-in note (Phase 3, TSK-300):
+      _cancellation_requested is a threading.Event settable from outside to
+      signal barge-in. In Phase 1 it is never set (CancelToken no-op).
     """
 
     def __init__(
@@ -167,72 +170,75 @@ class VoiceStateMachine:
         self._router = router
         self._wake_word_detector = wake_word_detector
         self._state: VoiceState = VoiceState.IDLE
-        # True dopo la prima attivazione wake word: riascolta automaticamente
-        # dopo ogni risposta TTS (conversazione continua), no wake word richiesto.
+        # True after first wake word activation: automatically listens again
+        # after each TTS response (continuous conversation), no wake word required.
         self._continuous_mode: bool = False
-        # True quando attivata dalla voce ("handsfree"): niente wake word per
-        # l'intera sessione; _continuous_mode non viene mai resettato a False.
+        # True when activated by voice ("handsfree"): no wake word for
+        # the entire session; _continuous_mode is never reset to False.
         self._handsfree_mode: bool = False
-        # Lunghezza in caratteri dell'ultimo testo TTS pronunciato.
-        # Usato per calcolare il cooldown dinamico post-TTS (echo casse).
+        # Length in characters of the last spoken TTS text.
+        # Used to compute dynamic post-TTS cooldown (speaker echo).
         self._last_tts_chars: int = 0
-        # Impostato a True nel ramo wake_word_detected: filtra il primo trascritto
-        # che somiglia alla wake word (US-156, TSK-335). Sempre False in PTT/continuous
-        # senza wake word — il check nel ramo TRASCRIZIONE e' un no-op trasparente (AC6).
+        # Set to True in the wake_word_detected branch: filters the first transcript
+        # that resembles the wake word (US-156, TSK-335). Always False in PTT/continuous
+        # without wake word — the check in the TRASCRIZIONE branch is a transparent no-op (AC6).
         self._skip_next_utterance: bool = False
-        # Impostato dall'esterno per barge-in (Fase 3, TSK-300). No-op in Fase 1.
-        self._cancellation_requested: asyncio.Event = asyncio.Event()
-        # Flag invariante US-166 (TSK-368): True durante riproduzione tts_chunks.
-        # Blocca la transizione a CATTURA fino al completamento del TTS (AC3).
-        # _speak_feedback() NON è coperta da questo flag (vincolo D4).
+        # Set from outside for barge-in (Phase 3, TSK-300). No-op in Phase 1.
+        # threading.Event, not asyncio.Event: it is only a flag (is_set/clear/set, never
+        # awaited), and on Python 3.9 asyncio.Event() in the constructor binds to the
+        # current loop and fails outside an active loop. Also settable from other threads.
+        self._cancellation_requested: threading.Event = threading.Event()
+        # US-166 invariant flag (TSK-368): True during tts_chunks playback.
+        # Blocks transition to CATTURA until TTS completes (AC3).
+        # _speak_feedback() is NOT covered by this flag (constraint D4).
         self._tts_playing: bool = False
         self._tts_playing_since: float = 0.0
-        # Timestamp di ingresso in CATTURA e flag onset parlato (US-168, TSK-376).
-        # _cattura_start: re-inizializzato all'ingresso in CATTURA (anche via barge-in).
-        # _speech_onset:  True quando il VAD ha rilevato almeno un frame di parlato;
-        #                 disabilita l'onset_timeout check per il resto del turno.
-        self._cattura_start: float = 0.0
+        # CATTURA entry timestamp and speech-onset flag (US-168, TSK-376).
+        # _capture_start: re-initialized on CATTURA entry (including via barge-in).
+        # _speech_onset:  True when VAD has detected at least one speech frame;
+        #                 disables onset_timeout check for the rest of the turn.
+        self._capture_start: float = 0.0
         self._speech_onset: bool = False
-        # Seam session-owner (US-170 EP-046): no-op nell'implementazione corrente.
+        # Session-owner seam (US-170 EP-046): no-op in the current implementation.
         self._session_manager = VoiceSessionManager()
 
     # ------------------------------------------------------------------
-    # Feedback vocale TTS (sostituisce beep — US-160 revisione)
+    # Voice feedback TTS (replaces beep — US-160 revision)
     # ------------------------------------------------------------------
 
     async def _speak_feedback(self, text: str, sr: int = 22050) -> None:
-        """Sintetizza e riproduce una frase di stato via TTS + afplay.
+        """Synthesize and play a status phrase via TTS + afplay.
 
-        Sostituisce i beep sinusoidali con frasi parlate (es. 'Sono in ascolto',
-        'Ok, elaboro') per evitare il problema di startup latency Bluetooth:
-        una frase TTS e' abbastanza lunga da sopravvivere al warmup BT (~300ms).
-        Usa afplay (CoreAudio) su macOS per compatibilita' headset wireless.
+        Replaces sinusoidal beeps with spoken phrases (e.g. 'Sono in ascolto',
+        'Ok, elaboro') to avoid Bluetooth startup latency issues:
+        a TTS phrase is long enough to survive BT warmup (~300ms).
+        Uses afplay (CoreAudio) on macOS for wireless headset compatibility.
         """
         try:
             synth = await asyncio.to_thread(self._tts.synthesize, text)
             from voice.audio.beep import play_beep as _pb  # noqa: PLC0415
             await _pb(synth, sr)
         except Exception as exc:  # noqa: BLE001
-            log.warning("FSM: feedback vocale %r non riprodotto: %s", text, exc)
+            log.warning("FSM: voice feedback %r not played: %s", text, exc)
 
     # ------------------------------------------------------------------
-    # Proprieta' pubblica: state come stringa (DoD US-143 AC2)
+    # Public property: state as string (DoD US-143 AC2)
     # ------------------------------------------------------------------
 
     @property
     def state(self) -> str:
-        """Stato corrente come stringa ('IDLE', 'CATTURA', ...)."""
+        """Current state as string ('IDLE', 'CATTURA', ...)."""
         return self._state.value
 
     # ------------------------------------------------------------------
-    # Transizione interna con logging
+    # Internal transition with logging
     # ------------------------------------------------------------------
 
     def _transition(self, new_state: VoiceState, trigger: str) -> None:
-        """Esegue una transizione di stato e logga (US-143 AC2).
+        """Perform a state transition and log (US-143 AC2).
 
-        Formato log: ``FSM: {from} → {to} (trigger: {trigger})``
-        Scrive anche su voice-state.json per feedback visivo nelle sessioni file-pipe.
+        Log format: ``FSM: {from} → {to} (trigger: {trigger})``
+        Also writes to voice-state.json for visual feedback in file-pipe sessions.
         """
         log.info(
             "FSM: %s → %s (trigger: %s)",
@@ -244,8 +250,8 @@ class VoiceStateMachine:
         self._write_state_update(trigger)
 
     def _write_state_update(self, trigger: str, context: "dict | None" = None) -> None:
-        # write-only — voice-state.json è osservabilità esterna. NON viene mai riletto
-        # per ripristinare lo stato FSM al restart. L'init forza sempre IDLE (invariante C1).
+        # write-only — voice-state.json is external observability. NEVER re-read
+        # to restore FSM state on restart. Init always forces IDLE (invariant C1).
         import time as _time  # noqa: PLC0415
         payload: dict = {"state": self._state.value, "trigger": trigger, "ts": _time.time()}
         if context:
@@ -256,7 +262,7 @@ class VoiceStateMachine:
             log.debug("FSM: voice-state.json write failed: %s", exc)
 
     def _write_utterance_log(self, text: str) -> None:
-        """Scrive l'utterance trascritta su voice-in.json per visibilità in chat."""
+        """Write the transcribed utterance to voice-in.json for chat visibility."""
         import time as _time  # noqa: PLC0415
         import uuid as _uuid  # noqa: PLC0415
         try:
@@ -270,75 +276,75 @@ class VoiceStateMachine:
             log.debug("FSM: voice-in.json write failed: %s", exc)
 
     # ------------------------------------------------------------------
-    # run_once: un ciclo completo IDLE→IDLE
+    # run_once: one full IDLE→IDLE cycle
     # ------------------------------------------------------------------
 
     async def run_once(self) -> None:
-        """Esegue UN ciclo completo IDLE→CATTURA→TRASCRIZIONE→ELABORAZIONE→PARLATO→IDLE.
+        """Run ONE full cycle IDLE→CATTURA→TRASCRIZIONE→ELABORAZIONE→PARLATO→IDLE.
 
-        Fase 1 (push-to-talk sequenziale):
-          1. IDLE: attende pressione INVIO da tastiera
-          2. CATTURA: avvia capture; attende rilascio INVIO
-          3. TRASCRIZIONE: stop capture; drena queue; trascrive via STT
-          4. ELABORAZIONE: consuma stream eventi dal runtime; accumula testo TTS
-          5. PARLATO: sintetizza e riproduce ogni chunk TTS accumulato
-          6. IDLE: turno completato
+        Phase 1 (sequential push-to-talk):
+          1. IDLE: wait for INVIO key press
+          2. CATTURA: start capture; wait for INVIO release
+          3. TRASCRIZIONE: stop capture; drain queue; transcribe via STT
+          4. ELABORAZIONE: consume runtime event stream; accumulate TTS text
+          5. PARLATO: synthesize and play each accumulated TTS chunk
+          6. IDLE: turn completed
 
-        Turni vuoti (nessun audio o trascrizione vuota) vengono saltati con log
-        di warning e ritorno diretto a IDLE.
+        Empty turns (no audio or empty transcription) are skipped with
+        warning log and direct return to IDLE.
         """
-        from voice.core.session import new_session  # importazione lazy (evita circolare)
+        from voice.core.session import new_session  # lazy import (avoids circular)
 
         session = new_session()
         sr: int = 16000                        # samplerate Fase 1 (fixed)
         tts_sr: int = 22050                    # samplerate output piper-tts
-        self._last_tts_chars = 0               # reset per questo turno (cooldown corretto)
+        self._last_tts_chars = 0               # reset for this turn (correct cooldown)
 
-        # Assicura partenza da IDLE (guardia difensiva)
+        # Ensure start from IDLE (defensive guard)
         if self._state != VoiceState.IDLE:
             log.warning(
-                "FSM: run_once invocato in stato %s; reset forzato a IDLE",
+                "FSM: run_once invoked in state %s; forced reset to IDLE",
                 self._state.value,
             )
             self._state = VoiceState.IDLE
 
         # ---------------------------------------------------------------
-        # Watchdog tts_playing (US-166, TSK-368): reset flag se TTS è rimasto
-        # bloccato oltre la soglia di sicurezza (config.tts.playing_watchdog_s).
-        # Previene starvation permanente del ciclo IDLE→CATTURA in caso di
-        # eccezione non gestita nel path PARLATO.
+        # Watchdog tts_playing (US-166, TSK-368): reset flag if TTS remained
+        # stuck beyond safety threshold (config.tts.playing_watchdog_s).
+        # Prevents permanent starvation of the IDLE→CATTURA cycle in case of
+        # unhandled exception in the PARLATO path.
         # ---------------------------------------------------------------
         if (self._tts_playing and
                 time.monotonic() - self._tts_playing_since > self._config.tts.playing_watchdog_s):
             log.warning(
-                "watchdog tts_playing scattato dopo %ds — reset flag",
+                "tts_playing watchdog fired after %ds, resetting the flag",
                 self._config.tts.playing_watchdog_s,
             )
             self._tts_playing = False
 
         # ---------------------------------------------------------------
-        # [1] IDLE — attesa: conversazione continua | wake word | PTT
+        # [1] IDLE — wait: continuous conversation | wake word | PTT
         # ---------------------------------------------------------------
         if self._continuous_mode:
-            # Gate invariante US-166 (TSK-368, AC5): blocca CATTURA se TTS in corso.
+            # US-166 invariant gate (TSK-368, AC5): block CATTURA if TTS in progress.
             if self._tts_playing:
-                log.warning("transizione a CATTURA bloccata: TTS in riproduzione")
+                log.warning("transition to CATTURA blocked: TTS is playing")
                 return
-            await asyncio.sleep(1.0)              # cooldown fisso post-TTS (rimossa euristica device-name AC5)
-            _drain_queue(self._capture.queue)     # flush eco residuo
+            await asyncio.sleep(1.0)              # fixed post-TTS cooldown (device-name heuristic removed AC5)
+            _drain_queue(self._capture.queue)     # flush residual echo
             await self._speak_feedback("Sono in ascolto.", tts_sr)
             if self._handsfree_mode:
                 print("\r🔊 Handsfree — parla pure")
             else:
                 print("\r💬 Pronti — parla pure")
             self._transition(
-                VoiceState.CATTURA,
+                VoiceState.CAPTURE,
                 trigger="handsfree" if self._handsfree_mode else "conversazione_continua",
             )
 
         elif self._config.wake_word.enabled and self._wake_word_detector is not None:
             log.info(
-                "FSM: in attesa (pronuncia '%s' per iniziare)...",
+                "FSM: waiting (say '%s' to start)...",
                 self._config.wake_word.keyword,
             )
             self._capture.start()
@@ -360,18 +366,18 @@ class VoiceStateMachine:
             # ---------------------------------------------------------------
             # [2] IDLE → CATTURA (wake word)
             # ---------------------------------------------------------------
-            # Gate invariante US-166 (TSK-368): blocca CATTURA se TTS in corso.
+            # US-166 invariant gate (TSK-368): block CATTURA if TTS in progress.
             if self._tts_playing:
-                log.warning("transizione a CATTURA bloccata: TTS in riproduzione")
+                log.warning("transition to CATTURA blocked: TTS is playing")
                 return
-            self._transition(VoiceState.CATTURA, trigger="wake_word_detected")
-            # Primo turno dopo wake word: filtra la wake word stessa se catturata
-            # come utterance (US-156, TSK-335). Reset automatico nel ramo TRASCRIZIONE.
+            self._transition(VoiceState.CAPTURE, trigger="wake_word_detected")
+            # First turn after wake word: filter the wake word itself if captured
+            # as utterance (US-156, TSK-335). Automatic reset in TRASCRIZIONE branch.
             self._skip_next_utterance = True
-            self._continuous_mode = True  # modalità conversazione attiva
+            self._continuous_mode = True  # continuous conversation mode active
 
         else:
-            log.info("FSM: in attesa (premi INVIO per iniziare a parlare)...")
+            log.info("FSM: waiting (press ENTER to start speaking)...")
             try:
                 await asyncio.to_thread(input, "")
             except EOFError:
@@ -379,77 +385,77 @@ class VoiceStateMachine:
             # ---------------------------------------------------------------
             # [2] IDLE → CATTURA (PTT)
             # ---------------------------------------------------------------
-            # Gate invariante US-166 (TSK-368): blocca CATTURA se TTS in corso.
+            # US-166 invariant gate (TSK-368): block CATTURA if TTS in progress.
             if self._tts_playing:
-                log.warning("transizione a CATTURA bloccata: TTS in riproduzione")
+                log.warning("transition to CATTURA blocked: TTS is playing")
                 return
-            self._transition(VoiceState.CATTURA, trigger="INVIO_premuto")
+            self._transition(VoiceState.CAPTURE, trigger="INVIO_premuto")
 
         # ---------------------------------------------------------------
-        # CATTURA: VAD endpointing automatico
+        # CATTURA: automatic VAD endpointing
         # ---------------------------------------------------------------
         self._capture.start()
-        log.info("FSM: cattura in corso (VAD endpointing)...")
+        log.info("FSM: capture in progress (VAD endpointing)...")
         print("\r🔴 Registro — parla ora...", flush=True)
 
         captured_frames: list[bytes] = []
         vad_loop = asyncio.get_running_loop()
         self._vad.reset()
-        # Inizializzazione timer CATTURA config-driven (US-168, TSK-376).
-        # Re-eseguita qui: funziona sia per il percorso nominale sia per barge-in
-        # (PARLATO → CATTURA), azzerando i timer a ogni nuovo ingresso nello stato.
-        self._cattura_start = time.monotonic()
+        # Config-driven CATTURA timer initialization (US-168, TSK-376).
+        # Re-run here: works for both nominal path and barge-in
+        # (PARLATO → CATTURA), resetting timers on each new state entry.
+        self._capture_start = time.monotonic()
         self._speech_onset = False
 
         # ------------------------------------------------------------------
-        # Liveness check periodico in CATTURA (TSK-396 — fix FSM pickup post-shutdown)
+        # Periodic liveness check in CATTURA (TSK-396 — fix FSM pickup post-shutdown)
         #
-        # Scenario di failure (root cause documentata):
-        #   1. FSM in CATTURA; consumer (file-pipe) termina per crash o SIGTERM.
-        #   2. CONSUMER_ALIVE diventa stale dopo consumer_alive_ttl_s (default 10s).
-        #   3. Senza questo check, la FSM continua a catturare audio fino al VAD
-        #      endpoint (onset_timeout_s=5s) o max_duration_s (30s), poi esegue STT,
-        #      e solo in step [4] rileva il consumer morto. Il tempo di recupero
-        #      può arrivare a 30s + latenza STT.
-        #   4. In modalità continuous/handsfree, il prossimo run_once() rientra
-        #      immediatamente in CATTURA (perché _continuous_mode=True e non viene
-        #      resettato), creando un busy-loop: cattura → consumer_non_connesso
-        #      → IDLE → cattura → ...
+        # Failure scenario (documented root cause):
+        #   1. FSM in CATTURA; consumer (file-pipe) exits due to crash or SIGTERM.
+        #   2. CONSUMER_ALIVE becomes stale after consumer_alive_ttl_s (default 10s).
+        #   3. Without this check, the FSM keeps capturing audio until VAD
+        #      endpoint (onset_timeout_s=5s) or max_duration_s (30s), then runs STT,
+        #      and only in step [4] detects the dead consumer. Recovery time
+        #      can reach 30s + STT latency.
+        #   4. In continuous/handsfree mode, the next run_once() re-enters
+        #      CATTURA immediately (because _continuous_mode=True and is not
+        #      reset), creating a busy-loop: capture → consumer_non_connesso
+        #      → IDLE → capture → ...
         #
-        # Fix: verifica liveness ogni _CATTURA_LIVENESS_INTERVAL_S (5s). Se il
-        # consumer è morto → stop capture, reset _continuous_mode, torna a IDLE.
-        # Per adapter non-file-pipe (mock, anthropic, ollama, ecc.) is_consumer_alive()
-        # ritorna sempre True → questa path è un no-op trasparente (AC5 invariato).
+        # Fix: check liveness every _CAPTURE_LIVENESS_INTERVAL_S (5s). If the
+        # consumer is dead → stop capture, reset _continuous_mode, return to IDLE.
+        # For non-file-pipe adapters (mock, anthropic, ollama, etc.) is_consumer_alive()
+        # always returns True → this path is a transparent no-op (AC5 unchanged).
         # ------------------------------------------------------------------
-        _cattura_liveness_last: float = self._cattura_start
+        _capture_liveness_last: float = self._capture_start
 
         while True:
             # ------------------------------------------------------------------
-            # Timer onset e max-duration (US-168 AC1/AC2) — valutati a ogni frame,
-            # indipendentemente dal ramo queue.get/Empty. Sostituiscono il vecchio
-            # deadline hardcoded 8s (rimosso, TSK-376).
+            # Onset and max-duration timers (US-168 AC1/AC2) — evaluated each frame,
+            # regardless of queue.get/Empty branch. Replace the old
+            # hardcoded 8s deadline (removed, TSK-376).
             # ------------------------------------------------------------------
             _now = time.monotonic()
-            _elapsed = _now - self._cattura_start
+            _elapsed = _now - self._capture_start
 
             # ------------------------------------------------------------------
-            # Liveness check periodico (TSK-396): ogni _CATTURA_LIVENESS_INTERVAL_S
-            # secondi verifica che il consumer sia ancora connesso.
-            # Evita di completare la cattura + STT prima di scoprire il consumer morto.
+            # Periodic liveness check (TSK-396): every _CAPTURE_LIVENESS_INTERVAL_S
+            # seconds verify that the consumer is still connected.
+            # Avoid completing capture + STT before discovering the dead consumer.
             # ------------------------------------------------------------------
-            if _now - _cattura_liveness_last >= _CATTURA_LIVENESS_INTERVAL_S:
-                _cattura_liveness_last = _now
+            if _now - _capture_liveness_last >= _CAPTURE_LIVENESS_INTERVAL_S:
+                _capture_liveness_last = _now
                 if not self._runtime.is_consumer_alive():
                     log.warning(
-                        "FSM CATTURA: consumer non connesso (liveness check periodico) "
-                        "— abort capture, torno a IDLE"
+                        "FSM CATTURA: consumer not connected (periodic liveness check) "
+                        "— aborting capture, back to IDLE"
                     )
                     self._capture.stop()
-                    # Reset _continuous_mode: previene re-ingresso immediato in CATTURA
-                    # nel prossimo run_once() (TSK-396 fix busy-loop post-shutdown).
+                    # Reset _continuous_mode: prevents immediate re-entry into CATTURA
+                    # on next run_once() (TSK-396 fix busy-loop post-shutdown).
                     if self._continuous_mode:
                         log.info(
-                            "FSM: _continuous_mode reset — consumer morto rilevato in CATTURA"
+                            "FSM: _continuous_mode reset — dead consumer detected in CATTURA"
                         )
                         self._continuous_mode = False
                     self._transition(VoiceState.IDLE, trigger="consumer_morto_in_cattura")
@@ -457,7 +463,7 @@ class VoiceStateMachine:
 
             if not self._speech_onset and _elapsed > self._config.capture.onset_timeout_s:
                 log.info(
-                    "FSM: onset_timeout (%ds): nessun onset VAD — torno a IDLE",
+                    "FSM: onset_timeout (%ds): no VAD onset — back to IDLE",
                     self._config.capture.onset_timeout_s,
                 )
                 self._capture.stop()
@@ -468,7 +474,7 @@ class VoiceStateMachine:
 
             if _elapsed > self._config.capture.max_duration_s:
                 log.warning(
-                    "FSM: max_capture_duration (%ds) superato — torno a IDLE senza STT",
+                    "FSM: max_capture_duration (%ds) exceeded — back to IDLE without STT",
                     self._config.capture.max_duration_s,
                 )
                 self._capture.stop()
@@ -482,11 +488,11 @@ class VoiceStateMachine:
                     None, lambda: self._capture.queue.get(timeout=0.5)
                 )
             except _queue_module.Empty:
-                # I timer vengono controllati in cima al loop: nessun check aggiuntivo
-                # sul tempo nel ramo Empty (vecchio deadline rimosso, TSK-376).
+                # Timers are checked at the top of the loop: no additional check
+                # on time in the Empty branch (old deadline removed, TSK-376).
                 continue
 
-            # float32 → PCM int16 bytes per Endpointer/SileroVAD
+            # float32 → PCM int16 bytes for Endpointer/SileroVAD
             _mono = frame_float[:, 0] if frame_float.ndim > 1 else frame_float.ravel()
             _frame_bytes = (
                 np.clip(_mono, -1.0, 1.0) * 32767.0
@@ -494,69 +500,69 @@ class VoiceStateMachine:
             captured_frames.append(_frame_bytes)
 
             if self._vad.feed_frame(_frame_bytes, sr):
-                log.info("FSM: fine-turno VAD rilevato")
+                log.info("FSM: VAD end of turn detected")
                 break
 
-            # Aggiorna onset (US-168 AC1): speech_started diventa True dopo che
-            # feed_frame ha processato un frame con parlato. Una volta impostato,
-            # disabilita il controllo onset_timeout per il resto del turno.
+            # Update onset (US-168 AC1): speech_started becomes True after
+            # feed_frame has processed a speech frame. Once set,
+            # disables onset_timeout check for the rest of the turn.
             if not self._speech_onset and self._vad.speech_started:
                 self._speech_onset = True
 
-        # Chiudi microfono PRIMA del beep: evita conflitto PortAudio input/output
-        # sullo stesso device fisico (PaErrorCode -9986 paInvalidDevice su macOS).
+        # Close microphone BEFORE beep: avoid PortAudio input/output conflict
+        # on the same physical device (PaErrorCode -9986 paInvalidDevice on macOS).
         self._capture.stop()
 
-        # Feedback vocale ricezione messaggio
+        # Voice feedback for message received
         await self._speak_feedback("Ok, elaboro.", tts_sr)
         print("\r✍️  Trascrivo...", flush=True)
 
         # ---------------------------------------------------------------
         # [3] CATTURA → TRASCRIZIONE
         # ---------------------------------------------------------------
-        self._transition(VoiceState.TRASCRIZIONE, trigger="VAD_endpoint")
-        # capture.stop() già chiamato prima del beep
+        self._transition(VoiceState.TRANSCRIPTION, trigger="VAD_endpoint")
+        # capture.stop() already called before beep
 
         audio_bytes = b"".join(captured_frames) if captured_frames else _drain_queue(self._capture.queue)
         if not audio_bytes:
-            log.warning("FSM: nessun audio catturato; turno saltato → IDLE")
+            log.warning("FSM: no audio captured; turn skipped → IDLE")
             self._state = VoiceState.IDLE
             log.info("FSM: IDLE → IDLE (trigger: audio_vuoto)")
             return
 
         text: str = await self._stt.transcribe(audio_bytes, sr)
         if not text or not text.strip():
-            log.warning("FSM: trascrizione vuota; turno saltato → IDLE")
+            log.warning("FSM: empty transcription; turn skipped → IDLE")
             self._state = VoiceState.IDLE
             log.info("FSM: TRASCRIZIONE → IDLE (trigger: testo_vuoto)")
             return
 
-        # --- Filtro wake-word primo turno (US-156, TSK-335) ---
-        # _skip_next_utterance e' True SOLO dopo wake_word_detected (AC6: no-op in PTT).
-        # filter_threshold: usa getattr per backward compat con TSK-337 non ancora eseguito.
+        # --- Wake-word first-turn filter (US-156, TSK-335) ---
+        # _skip_next_utterance is True ONLY after wake_word_detected (AC6: no-op in PTT).
+        # filter_threshold: use getattr for backward compat with TSK-337 not yet executed.
         if self._skip_next_utterance:
-            self._skip_next_utterance = False  # reset: vale solo sul primo turno
+            self._skip_next_utterance = False  # reset: applies only on first turn
             keyword = self._config.wake_word.keyword
             dist = levenshtein(text.lower().strip(), keyword.lower())
             if dist < getattr(self._config.wake_word, "filter_threshold", 3):
                 log.debug(
-                    "Wake-word utterance scartata: %r (distanza Levenshtein=%d)",
+                    "Wake-word utterance discarded: %r (Levenshtein distance=%d)",
                     text,
                     dist,
                 )
-                # Transizione a IDLE: replica il comportamento "testo vuoto" (AC4)
+                # Transition to IDLE: mirrors "empty text" behavior (AC4)
                 self._state = VoiceState.IDLE
                 log.info(
                     "FSM: TRASCRIZIONE → IDLE (trigger: wake_word_utterance_scartata)"
                 )
                 return
-            # altrimenti: il primo turno era gia' un comando reale, prosegui normalmente
+            # otherwise: first turn was already a real command, continue normally
 
-        log.info("FSM: testo trascritto → %r", text)
+        log.info("FSM: text transcribed → %r", text)
         print(f"\n👤 Tu: {text}", flush=True)
-        self._write_utterance_log(text)  # visibilità in chat indipendente dal provider
+        self._write_utterance_log(text)  # chat visibility independent of provider
 
-        # --- Comandi vocali locali (nessuna chiamata LLM) ---
+        # --- Local voice commands (no LLM call) ---
         voice_cmd = self._detect_voice_command(text)
         if voice_cmd:
             await self._handle_voice_command(voice_cmd, tts_sr)
@@ -564,25 +570,25 @@ class VoiceStateMachine:
             return
 
         # ---------------------------------------------------------------
-        # [4] TRASCRIZIONE → ELABORAZIONE (con pre-flight liveness US-167)
+        # [4] TRASCRIZIONE → ELABORAZIONE (with pre-flight liveness US-167)
         # ---------------------------------------------------------------
-        # Pre-flight liveness check (US-167 C3 AC1/AC2): se il consumer
-        # (file-pipe adapter) non è connesso, emetti feedback TTS e torna a
-        # IDLE senza attendere il timeout di 180s. Per tutti gli adapter non
-        # file-pipe is_consumer_alive() ritorna sempre True → path nominale
-        # invariato (AC5). Il check è one-shot sincrono (TTL file lookup).
+        # Pre-flight liveness check (US-167 C3 AC1/AC2): if the consumer
+        # (file-pipe adapter) is not connected, emit TTS feedback and return to
+        # IDLE without waiting for the 180s timeout. For all non-
+        # file-pipe adapters is_consumer_alive() always returns True → nominal path
+        # unchanged (AC5). Check is one-shot synchronous (TTL file lookup).
         if not self._runtime.is_consumer_alive():
             log.warning(
-                "consumer non connesso (liveness check fallito) — feedback + torno a IDLE"
+                "consumer not connected (liveness check failed) — feedback + back to IDLE"
             )
-            # TSK-396: reset _continuous_mode per prevenire il busy-loop post-shutdown.
-            # Root cause: senza reset, run_loop() chiama subito run_once() che, con
-            # _continuous_mode=True, salta l'attesa INVIO/wake-word e rientra in CATTURA,
-            # ritrovando il consumer morto e ripetendo all'infinito la sequenza
-            # «cattura → liveness fail → "Nessuna sessione" TTS → IDLE → cattura».
+            # TSK-396: reset _continuous_mode to prevent post-shutdown busy-loop.
+            # Root cause: without reset, run_loop() immediately calls run_once() which, with
+            # _continuous_mode=True, skips INVIO/wake-word wait and re-enters CATTURA,
+            # finding the dead consumer again and repeating the sequence forever
+            # «capture → liveness fail → "Nessuna sessione" TTS → IDLE → capture».
             if self._continuous_mode:
                 log.info(
-                    "FSM: _continuous_mode reset — consumer non connesso pre-ELABORAZIONE"
+                    "FSM: _continuous_mode reset — consumer not connected before PROCESSING"
                 )
                 self._continuous_mode = False
             await self._speak_feedback(self._config.runtime.not_connected_message)
@@ -590,20 +596,20 @@ class VoiceStateMachine:
             return
 
         print(f"\r⚙️  Elaboro...", flush=True)
-        self._transition(VoiceState.ELABORAZIONE, trigger="testo_pronto")
+        self._transition(VoiceState.PROCESSING, trigger="testo_pronto")
 
         tts_chunks: list[str] = []
         async for event in self._runtime.submit(text, session.session_id):
             continue_turn: bool = await self._router.route(event)
             if isinstance(event, Acknowledgment):
-                # Acknowledgment → solo print (no TTS): l'Acknowledgment viene emesso
-                # prima che l'LLM inizi, quindi sintetizzarlo crea un silenzio
-                # post-ack peggio del non farlo. Il feedback audio è già il ack_beep.
+                # Acknowledgment → print only (no TTS): Acknowledgment is emitted
+                # before the LLM starts, so synthesizing it creates silence
+                # post-ack worse than not doing it. Audio feedback is already ack_beep.
                 print(f"  💭 {event.text}", flush=True)
             elif isinstance(event, SpokenSummary):
                 tts_chunks.append(event.text)
             if not continue_turn:
-                # Done o Error: fine elaborazione
+                # Done or Error: end processing
                 break
 
         if tts_chunks:
@@ -611,45 +617,45 @@ class VoiceStateMachine:
             self._last_tts_chars = sum(len(c) for c in tts_chunks)
 
         # ---------------------------------------------------------------
-        # [5] ELABORAZIONE → PARLATO (solo se ci sono chunk da pronunciare)
+        # [5] ELABORAZIONE → PARLATO (only if there are chunks to speak)
         # ---------------------------------------------------------------
         if tts_chunks:
-            self._transition(VoiceState.PARLATO, trigger="elaborazione_completata")
+            self._transition(VoiceState.SPEAKING, trigger="elaborazione_completata")
 
             if self._config.barge_in.enabled:
                 # ----------------------------------------------------------
-                # Fase 3: playback TTS con rilevamento barge-in concorrente
+                # Phase 3: TTS playback with concurrent barge-in detection
                 # (US-144 AC2 — TSK-301)
                 # ----------------------------------------------------------
-                # Flag US-166 (TSK-368): set prima del playback, clear in finally.
+                # US-166 flag (TSK-368): set before playback, clear in finally.
                 self._tts_playing = True
                 self._tts_playing_since = time.monotonic()
                 try:
-                    barge_in_occurred = await self._run_parlato_barge_in(
+                    barge_in_occurred = await self._run_speaking_barge_in(
                         tts_chunks, session.session_id, tts_sr
                     )
                 finally:
-                    # Clear PRIMA della potenziale re-entry a CATTURA (vincolo D5).
+                    # Clear BEFORE potential re-entry to CATTURA (constraint D5).
                     self._tts_playing = False
 
                 if barge_in_occurred:
-                    # PARLATO → CATTURA (non IDLE) — US-144 AC2d
-                    self._transition(VoiceState.CATTURA, trigger="barge-in")
-                    # turno interrotto; il prossimo ciclo di run_loop ripartira' da IDLE
+                    # PARLATO → CATTURA (not IDLE) — US-144 AC2d
+                    self._transition(VoiceState.CAPTURE, trigger="barge-in")
+                    # turn interrupted; next run_loop cycle will restart from IDLE
                     return
-                # Nessun barge-in: fall-through alla transizione IDLE
+                # No barge-in: fall-through to IDLE transition
 
             else:
                 # ----------------------------------------------------------
-                # Fase 1/2: sequential, nessun barge-in (backward compat)
+                # Phase 1/2: sequential, no barge-in (backward compat)
                 # ----------------------------------------------------------
-                # Flag US-166 (TSK-368): set prima del loop TTS, clear in finally.
+                # US-166 flag (TSK-368): set before TTS loop, clear in finally.
                 self._tts_playing = True
                 self._tts_playing_since = time.monotonic()
                 try:
                     for chunk in tts_chunks:
                         if self._cancellation_requested.is_set():
-                            log.info("FSM: barge-in rilevato; sintesi interrotta")
+                            log.info("FSM: barge-in detected; synthesis interrupted")
                             break
                         try:
                             synth: "np.ndarray" = await asyncio.to_thread(
@@ -657,18 +663,18 @@ class VoiceStateMachine:
                             )
                             await asyncio.to_thread(self._playback.play, synth, tts_sr)
                         except Exception as exc:  # noqa: BLE001
-                            log.error("FSM: errore sintesi/playback (%r): %s", chunk[:30], exc)
+                            log.error("FSM: synthesis/playback error (%r): %s", chunk[:30], exc)
                             print(f"\r❌ Errore TTS: {exc}", flush=True)
                             try:
                                 from voice.audio.beep import generate_error_beep  # noqa: PLC0415
                                 _err_beep = generate_error_beep(tts_sr)
                                 await asyncio.to_thread(self._playback.play, _err_beep, tts_sr)
                             except Exception:  # noqa: BLE001
-                                pass  # se anche il beep fallisce, non fare altro
+                                pass  # if beep also fails, do nothing else
                 finally:
                     self._tts_playing = False
         else:
-            # Nessun testo parlato prodotto: transizione diretta a IDLE
+            # No spoken text produced: direct transition to IDLE
             log.info(
                 "FSM: %s → IDLE (trigger: nessun_testo_parlato)",
                 self._state.value,
@@ -684,60 +690,60 @@ class VoiceStateMachine:
         self._transition(VoiceState.IDLE, trigger="turno_completato")
 
     # ------------------------------------------------------------------
-    # _run_parlato_barge_in: Fase 3 — playback + detector concorrenti
+    # _run_speaking_barge_in: Phase 3 — concurrent playback + detector
     # ------------------------------------------------------------------
 
-    async def _run_parlato_barge_in(
+    async def _run_speaking_barge_in(
         self,
         tts_chunks: "list[str]",
         session_id: str,
         tts_sr: int,
     ) -> bool:
-        """Fase 3: playback TTS con rilevamento barge-in concorrente (US-144 AC2).
+        """Phase 3: TTS playback with concurrent barge-in detection (US-144 AC2).
 
-        Lancia due task asyncio in parallelo:
-          - playback_task: legge chunk dalla coda TTS, sintetizza e riproduce.
-          - detector_task: monitora i frame audio in ingresso tramite BargeinDetector
-            e cancella playback_task se rileva voce (RMS pre-gate + VAD debounce).
+        Launches two asyncio tasks in parallel:
+          - playback_task: reads chunks from TTS queue, synthesizes and plays.
+          - detector_task: monitors incoming audio frames via BargeinDetector
+            and cancels playback_task if voice detected (RMS pre-gate + VAD debounce).
 
-        Alla conferma del barge-in:
-          1. BargeinDetector.monitor() ha gia' chiamato playback_task.cancel()
-             e playback.abort() per stop immediato (US-144 AC2a).
-          2. cancel_turn() svuota la coda TTS e propaga cancel al runtime LLM
+        On barge-in confirmation:
+          1. BargeinDetector.monitor() has already called playback_task.cancel()
+             and playback.abort() for immediate stop (US-144 AC2a).
+          2. cancel_turn() flushes TTS queue and propagates cancel to LLM runtime
              (US-144 AC2b/AC2c).
-        Il teardown attende asyncio.gather(..., return_exceptions=True) garantendo
-        che entrambi i task siano terminati prima della transizione (US-144 AC2c).
+        Teardown awaits asyncio.gather(..., return_exceptions=True) ensuring
+        both tasks have finished before transition (US-144 AC2c).
 
         Args:
-            tts_chunks: lista di chunk di testo da sintetizzare e riprodurre.
-            session_id: identificatore del turno corrente (passato a cancel_turn).
-            tts_sr:     samplerate TTS in Hz (tipicamente 22050 per piper-tts).
+            tts_chunks: list of text chunks to synthesize and play.
+            session_id: current turn identifier (passed to cancel_turn).
+            tts_sr:     TTS sample rate in Hz (typically 22050 for piper-tts).
 
         Returns:
-            True  — barge-in rilevato e confermato (playback interrotto).
-            False — playback terminato naturalmente, nessun barge-in.
+            True  — barge-in detected and confirmed (playback interrupted).
+            False — playback finished naturally, no barge-in.
 
         Note:
-            Il VAD per barge-in usa la soglia configurata in
-            config.barge_in.vad_threshold (default 0.7, piu' alta della soglia
-            CATTURA 0.5) per ridurre falsi trigger da rumore o audio TTS captato
-            con altoparlanti (US-144 AC5/AC6).
+            Barge-in VAD uses the threshold configured in
+            config.barge_in.vad_threshold (default 0.7, higher than
+            CATTURA 0.5) to reduce false triggers from noise or TTS audio captured
+            by speakers (US-144 AC5/AC6).
 
-            self._vad e' un Endpointer; il VADBase sottostante (self._vad._vad)
-            viene passato direttamente al BargeinDetector (gia' pre-configurato
-            dall'Endpointer — cfr. BargeinDetector.__init__ docstring).
-            # pending_clarification: se in futuro Endpointer espone il VADBase
-            # come proprieta' pubblica, aggiornare questo accesso privato.
+            self._vad is an Endpointer; the underlying VADBase (self._vad._vad)
+            is passed directly to BargeinDetector (already pre-configured
+            by Endpointer — see BargeinDetector.__init__ docstring).
+            # pending_clarification: if Endpointer exposes VADBase
+            # as a public property in the future, update this private access.
         """
-        # Import lazy: non importa torch/webrtcvad a livello di modulo (DoD TSK-300)
+        # Lazy import: does not import torch/webrtcvad at module level (DoD TSK-300)
         from voice.core.cancellation import BargeinDetector, cancel_turn  # noqa: PLC0415
 
-        # Coda TTS: contiene i chunk non ancora pronunciati (flush in cancel_turn)
+        # TTS queue: holds chunks not yet spoken (flushed in cancel_turn)
         tts_queue: asyncio.Queue = asyncio.Queue()
         for chunk in tts_chunks:
             tts_queue.put_nowait(chunk)
 
-        # Task playback: sintetizza e riproduce i chunk dalla coda TTS
+        # Playback task: synthesizes and plays chunks from TTS queue
         async def _playback_worker() -> None:
             while not tts_queue.empty():
                 chunk: str = tts_queue.get_nowait()
@@ -748,9 +754,9 @@ class VoiceStateMachine:
 
         playback_task: asyncio.Task = asyncio.create_task(_playback_worker())
 
-        # BargeinDetector: VADBase estratto dall'Endpointer (self._vad._vad)
-        # La vad_threshold configura la soglia documentata nel detector;
-        # il VAD e' gia' pre-istanziato dall'Endpointer con i suoi parametri.
+        # BargeinDetector: VADBase extracted from Endpointer (self._vad._vad)
+        # vad_threshold configures the documented threshold in the detector;
+        # VAD is already pre-instantiated by Endpointer with its parameters.
         detector = BargeinDetector(
             vad=self._vad._vad,  # type: ignore[union-attr]  # Endpointer._vad = VADBase
             capture=self._capture,
@@ -760,20 +766,20 @@ class VoiceStateMachine:
             detector.monitor(playback_task, self._playback)
         )
 
-        # Teardown: attende la terminazione di entrambi i task (US-144 AC2c)
+        # Teardown: wait for both tasks to finish (US-144 AC2c)
         results = await asyncio.gather(playback_task, detector_task, return_exceptions=True)
 
-        # results[1]: True (barge-in rilevato) | False | Exception
+        # results[1]: True (barge-in detected) | False | Exception
         barge_in_detected: bool = results[1] is True
 
         if barge_in_detected:
             log.info(
-                "FSM: barge-in confermato in PARLATO; "
-                "avvio sequenza cancel_turn (session_id=%s)",
+                "FSM: barge-in confirmed in SPEAKING; "
+                "starting the cancel_turn sequence (session_id=%s)",
                 session_id,
             )
-            # Passi 2-3 della sequenza cancel: flush TTS queue + cancel runtime
-            # (Passo 1 — stop TTS — gia' eseguito da BargeinDetector.monitor())
+            # Steps 2-3 of cancel sequence: flush TTS queue + cancel runtime
+            # (Step 1 — stop TTS — already done by BargeinDetector.monitor())
             await cancel_turn(
                 playback_task,
                 tts_queue,
@@ -785,7 +791,7 @@ class VoiceStateMachine:
         return barge_in_detected
 
     # ------------------------------------------------------------------
-    # run_turn: firma DoD (US-143 AC2) — wrapper su run_once()
+    # run_turn: DoD signature (US-143 AC2) — wrapper over run_once()
     # ------------------------------------------------------------------
 
     async def run_turn(
@@ -798,21 +804,21 @@ class VoiceStateMachine:
         playback: "AudioPlayback",
         config: "VoiceConfig",
     ) -> None:
-        """Esegue un turno completo con dipendenze passate esplicitamente.
+        """Run a full turn with explicitly passed dependencies.
 
-        Firma compatibile con il DoD US-143 AC2. Sovrascrive temporaneamente
-        le dipendenze dell'istanza e chiama run_once(); le ripristina in finally.
+        Signature compatible with DoD US-143 AC2. Temporarily overrides
+        instance dependencies and calls run_once(); restores them in finally.
 
         Args:
-            capture:  AudioCapture per acquisire frame audio.
-            stt:      BaseSTT per la trascrizione.
-            runtime:  FactoryRuntime per l'elaborazione LLM.
-            router:   EventRouter per instradare eventi runtime.
-            tts:      TTSBase per la sintesi vocale.
-            playback: AudioPlayback per la riproduzione.
-            config:   VoiceConfig con parametri (samplerate, language, ecc.).
+            capture:  AudioCapture to acquire audio frames.
+            stt:      BaseSTT for transcription.
+            runtime:  FactoryRuntime for LLM processing.
+            router:   EventRouter to route runtime events.
+            tts:      TTSBase for speech synthesis.
+            playback: AudioPlayback for playback.
+            config:   VoiceConfig with parameters (samplerate, language, etc.).
         """
-        # Salva dipendenze originali
+        # Save original dependencies
         _orig = (
             self._capture,
             self._stt,
@@ -822,7 +828,7 @@ class VoiceStateMachine:
             self._playback,
             self._config,
         )
-        # Sovrascrive per questo turno
+        # Override for this turn
         self._capture = capture
         self._stt = stt
         self._runtime = runtime
@@ -833,7 +839,7 @@ class VoiceStateMachine:
         try:
             await self.run_once()
         finally:
-            # Ripristina i dipendenze originali
+            # Restore original dependencies
             (
                 self._capture,
                 self._stt,
@@ -845,38 +851,38 @@ class VoiceStateMachine:
             ) = _orig
 
     # ------------------------------------------------------------------
-    # run_loop: loop infinito (entry point principale)
+    # run_loop: infinite loop (main entry point)
     # ------------------------------------------------------------------
 
     async def run_loop(self) -> None:
-        """Loop infinito: chiama run_once() in ciclo fino a Ctrl+C.
+        """Infinite loop: calls run_once() in cycle until Ctrl+C.
 
-        Alla ricezione di KeyboardInterrupt effettua uno shutdown pulito:
-        chiama runtime.aclose() e logga la chiusura.
+        On KeyboardInterrupt performs clean shutdown:
+        calls runtime.aclose() and logs shutdown.
 
-        TSK-396: eccezioni non attese in run_once() (es. OSError audio, errore
-        rete, eccezione nel path CATTURA/ELABORAZIONE) vengono intercettate per
-        evitare che la FSM si blocchi in uno stato non-IDLE. Lo stato viene
-        resettato a IDLE e il loop continua, garantendo la resilienza del canale
-        vocale a fronte di errori transitori.
+        TSK-396: unexpected exceptions in run_once() (e.g. audio OSError, network
+        error, exception in CATTURA/ELABORAZIONE path) are caught to
+        prevent the FSM from getting stuck in a non-IDLE state. State is
+        reset to IDLE and the loop continues, ensuring voice channel resilience
+        against transient errors.
         """
-        log.info("FSM: avvio loop push-to-talk (Ctrl+C per uscire)")
+        log.info("FSM: starting the push-to-talk loop (Ctrl+C to quit)")
         try:
             while True:
                 self._cancellation_requested.clear()
                 try:
                     await self.run_once()
                 except KeyboardInterrupt:
-                    raise  # propaga al blocco except esterno
+                    raise  # propagate to outer except block
                 except Exception as exc:
-                    # TSK-396: recovery da eccezione inattesa in run_once.
-                    # Root cause: un'eccezione durante CATTURA o ELABORAZIONE può
-                    # lasciare la FSM in stato non-IDLE e/o la capture aperta.
-                    # Fix: log dell'errore, reset a IDLE, tentativo di stop capture,
-                    # continuazione del loop (no crash del processo voice).
+                    # TSK-396: recovery from unexpected exception in run_once.
+                    # Root cause: an exception during CATTURA or ELABORAZIONE can
+                    # leave the FSM in non-IDLE state and/or capture open.
+                    # Fix: log error, reset to IDLE, attempt capture stop,
+                    # continue loop (no voice process crash).
                     log.error(
-                        "FSM: eccezione non attesa in run_once [stato=%s]: %s "
-                        "— reset a IDLE e riprendo il loop",
+                        "FSM: unexpected exception in run_once [state=%s]: %s "
+                        "— resetting to IDLE and resuming the loop",
                         self._state.value,
                         exc,
                         exc_info=True,
@@ -885,29 +891,29 @@ class VoiceStateMachine:
                     try:
                         self._capture.stop()
                     except Exception:  # noqa: BLE001
-                        pass  # capture già ferma o non disponibile — non bloccare il recovery
+                        pass  # capture already stopped or unavailable — do not block recovery
         except KeyboardInterrupt:
-            log.info("FSM: interruzione richiesta da Ctrl+C")
+            log.info("FSM: interruption requested with Ctrl+C")
         finally:
             await self._runtime.aclose()
-            log.info("FSM: loop terminato, risorse rilasciate")
+            log.info("FSM: loop ended, resources released")
 
 
     # ------------------------------------------------------------------
-    # Comandi vocali locali (handsfree toggle)
+    # Local voice commands (handsfree toggle)
     # ------------------------------------------------------------------
 
-    # Keyword rilevate nella trascrizione per attivare/disattivare handsfree.
-    # Confronto lowercase, case-insensitive, substring match.
+    # Keywords detected in transcription to enable/disable handsfree.
+    # Lowercase comparison, case-insensitive, substring match.
     _HANDSFREE_ON_KEYWORDS = ("handsfree", "hands-free", "hands free", "mani libere")
     _HANDSFREE_OFF_KEYWORDS = ("disattiva handsfree", "disattiva hands-free", "modalità normale")
 
     def _detect_voice_command(self, text: str) -> "str | None":
-        """Ritorna il nome del comando se il testo contiene una keyword, altrimenti None.
+        """Return command name if text contains a keyword, otherwise None.
 
-        Le OFF-keywords vengono controllate prima perché includono le ON-keywords come
-        sottostringa ("disattiva handsfree" contiene "handsfree"): senza questo ordine
-        un comando OFF sarebbe riconosciuto erroneamente come ON.
+        OFF-keywords are checked first because they include ON-keywords as
+        substrings ("disattiva handsfree" contains "handsfree"): without this order
+        an OFF command would be incorrectly recognized as ON.
         """
         lower = text.lower().strip()
         for kw in self._HANDSFREE_OFF_KEYWORDS:
@@ -919,18 +925,18 @@ class VoiceStateMachine:
         return None
 
     async def _handle_voice_command(self, command: str, tts_sr: int) -> None:
-        """Esegue il comando vocale: aggiorna stato e risponde con TTS locale (no LLM)."""
+        """Execute voice command: update state and respond with local TTS (no LLM)."""
         if command == "handsfree_on":
             self._handsfree_mode = True
             self._continuous_mode = True
             msg = "Modalità handsfree attivata, posso ascoltarti senza bisogno di dire Prometeus."
             print("\r🔊 Handsfree ON")
-            log.info("FSM: handsfree_mode attivata")
+            log.info("FSM: handsfree_mode activated")
         elif command == "handsfree_off":
             self._handsfree_mode = False
             msg = "Modalità handsfree disattivata, dì Prometeus per ricominciare."
             print("\r🎤 Handsfree OFF")
-            log.info("FSM: handsfree_mode disattivata")
+            log.info("FSM: handsfree_mode deactivated")
         else:
             return
 
@@ -938,11 +944,11 @@ class VoiceStateMachine:
             synth = await asyncio.to_thread(self._tts.synthesize, msg)
             await asyncio.to_thread(self._playback.play, synth, tts_sr)
         except Exception as exc:  # noqa: BLE001
-            log.error("FSM: errore TTS comando vocale (%r): %s", command, exc)
+            log.error("FSM: voice command TTS error (%r): %s", command, exc)
 
 
 # ---------------------------------------------------------------------------
-# Alias di compatibilita' (orchestrator spec usa VoiceFSM)
+# Compatibility alias (orchestrator spec uses VoiceFSM)
 # ---------------------------------------------------------------------------
 
 VoiceFSM = VoiceStateMachine

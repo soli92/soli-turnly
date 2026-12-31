@@ -1,4 +1,5 @@
 ---
+description: "Governance del complexity budget di PATTERN.md (regola N:1 aggiunte e deprecazioni, PATTERN §23): check in sola lettura con report."
 command: /complexity-budget
 capability: EP-016
 pattern_ref: PATTERN §23
@@ -26,7 +27,7 @@ Invoca la skill `complexity-budget-check` (5 step) e mostra il report in output.
 
 ### /complexity-budget deprecate <section-ref> [--reason="<r>"] [--target="<vX.Y.Z>"]
 
-Helper per aggiungere una entry in `PATTERN.md §23.2 ## Sezione Deprecate` (cross-ADR-052 §B).
+Helper per aggiungere una entry in `PATTERN-governance.md §23.2 ## Sezione Deprecate` (cross-ADR-052 §B).
 **Non rimuove** la sezione (solo deprecation note); la rimozione effettiva avviene via Develop
 US-063 quando il `target` è raggiunto (ADR-056 §C).
 
@@ -42,7 +43,7 @@ Scrive `PATTERN.md` (single-writer = maintainer, coerente con R.S2 / R.A1).
 **Read-only**. Mostra:
 
 - Count sezioni attive (non deprecate) in `PATTERN.md`.
-- Count + lista delle deprecazioni attive in `PATTERN.md §23.2 ## Sezione Deprecate`.
+- Count + lista delle deprecazioni attive in `PATTERN-governance.md §23.2 ## Sezione Deprecate`.
 - Ultimo verdict da `complexity/budget-report-*.md`.
 - Delta rispetto alla versione precedente.
 

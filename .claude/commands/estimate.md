@@ -1,5 +1,6 @@
 ---
-description: Invoca estimation-analyst su uno scope (project/sprint/capacity/sales) per stima costi e tempi enterprise (EP-010 US-043). Stima il futuro (intervallo + confidenza + assunzioni + contingency), NON misura il passato. Flag --from-kanban, --review-accuracy, --aggregate-accuracy, --ephemeral. Fallback skill project-estimation (PERT-only se no storico).
+description: >-
+  Invoca estimation-analyst per stima costi e tempi enterprise (scope: project/sprint/capacity/sales). Output: intervallo + confidenza + contingency. Stima il futuro, NON misura il passato. Flag: --from-kanban, --review-accuracy, --ephemeral. Fallback: project-estimation PERT-only.
 argument-hint: <scope> [--method=rcf|pert|monte-carlo|hybrid|auto] [--contingency-pct=N] [--audience=executive|project] [--review-accuracy=<estimate_id>] [--aggregate-accuracy] [--output=<path>] [--ephemeral] [--similarity=high|medium|low] [--critical-path=<DAG-source>]
 allowed-tools: Read, Write, Edit, Glob, Bash
 ---

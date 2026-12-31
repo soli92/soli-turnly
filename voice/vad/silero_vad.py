@@ -1,13 +1,13 @@
-"""voice/vad/silero_vad.py — Wrapper Silero VAD (PyTorch-based).
+"""voice/vad/silero_vad.py — Silero VAD wrapper (PyTorch-based).
 
-Importabile senza torch installato: l'import di torch e del modello
-e' lazy (avviene al primo utilizzo tramite load_model / is_speech).
+Importable without torch installed: torch and model import
+is lazy (happens on first use via load_model / is_speech).
 
-Per installare le dipendenze:
+To install dependencies:
     pip install -e ".[voice]"
 
-Dipendenza: torch, torchaudio (inclusi in silero-vad)
-Modello:    snakers4/silero-vad (Torch Hub)
+Dependency: torch, torchaudio (included in silero-vad)
+Model:       snakers4/silero-vad (Torch Hub)
 """
 
 from __future__ import annotations
@@ -18,21 +18,21 @@ from typing import TYPE_CHECKING
 from voice.vad.base import VADBase
 
 if TYPE_CHECKING:
-    # Import solo per type checking — non eseguito a runtime se torch assente.
+    # Import for type checking only — not executed at runtime if torch is absent.
     import torch
 
 
 class SileroVAD(VADBase):
-    """VAD basato su Silero (snakers4/silero-vad) via PyTorch.
+    """VAD based on Silero (snakers4/silero-vad) via PyTorch.
 
-    Il modello viene caricato una volta sola al primo utilizzo (lazy init).
-    Su ambienti senza torch / silero-vad installati il costruttore non fallisce;
-    il fallimento avviene solo alla prima chiamata a is_speech() o load_model().
+    The model is loaded once on first use (lazy init).
+    On environments without torch / silero-vad installed the constructor does not fail;
+    failure occurs only on the first call to is_speech() or load_model().
 
     Args:
-        threshold:   Soglia di confidenza VAD (0.0-1.0, default 0.5).
-        sample_rate: Frequenza di campionamento attesa (default 16000 Hz).
-                     Silero supporta 8000 e 16000 Hz.
+        threshold:   VAD confidence threshold (0.0-1.0, default 0.5).
+        sample_rate: Expected sample rate (default 16000 Hz).
+                     Silero supports 8000 and 16000 Hz.
     """
 
     SUPPORTED_SAMPLE_RATES = (8000, 16000)
@@ -44,23 +44,23 @@ class SileroVAD(VADBase):
     ) -> None:
         if sample_rate not in self.SUPPORTED_SAMPLE_RATES:
             raise ValueError(
-                f"SileroVAD supporta solo sample_rate in {self.SUPPORTED_SAMPLE_RATES}, "
-                f"ricevuto: {sample_rate}"
+                f"SileroVAD only supports sample_rate in {self.SUPPORTED_SAMPLE_RATES}, "
+                f"got: {sample_rate}"
             )
         self.threshold = threshold
         self.sample_rate = sample_rate
 
-        # Lazy init — valorizzati da load_model()
+        # Lazy init — set by load_model()
         self._model = None
         self._get_speech_ts = None
         self._torch = None
 
     # ------------------------------------------------------------------
-    # Metodo di caricamento esplicito (usabile anche prima di is_speech)
+    # Explicit load method (usable before is_speech)
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
-        """Resetta lo stato interno del modello Silero tra un turno e l'altro."""
+        """Reset Silero model internal state between turns."""
         if self._model is not None:
             try:
                 self._model.reset_states()
@@ -68,33 +68,33 @@ class SileroVAD(VADBase):
                 pass
 
     def load_model(self, repo: str = "snakers4/silero-vad") -> None:
-        """Carica il modello Silero VAD da Torch Hub.
+        """Load Silero VAD model from Torch Hub.
 
-        Chiamato automaticamente da is_speech() al primo utilizzo.
-        Puo' essere invocato esplicitamente per anticipare il warm-up.
+        Called automatically by is_speech() on first use.
+        Can be invoked explicitly to anticipate warm-up.
 
         Args:
-            repo: Identificatore Torch Hub del modello (default 'snakers4/silero-vad').
+            repo: Torch Hub model identifier (default 'snakers4/silero-vad').
 
         Raises:
-            ImportError: Se torch non e' installato.
+            ImportError: If torch is not installed.
         """
         if self._model is not None:
-            return  # gia' caricato
+            return  # already loaded
 
         try:
             import torch  # noqa: PLC0415
         except ImportError as exc:
             raise ImportError(
-                "torch non e' installato. Per abilitare SileroVAD esegui:\n"
+                "torch is not installed. To enable SileroVAD run:\n"
                 "    pip install -e '.[voice]'\n"
-                "oppure installa torch separatamente: pip install torch"
+                "or install torch separately: pip install torch"
             ) from exc
 
         self._torch = torch
 
-        # Percorso 1: cache locale (git clone in torch hub dir) — nessuna rete.
-        # Percorso 2: torch.hub remoto con SSL bypass (macOS Python 3.12).
+        # Path 1: local cache (git clone in torch hub dir) — no network.
+        # Path 2: remote torch.hub with SSL bypass (macOS Python 3.12).
         import os as _os, ssl as _ssl  # noqa: PLC0415
         _hub_dir = torch.hub.get_dir()
         _local_candidates = [
@@ -113,7 +113,7 @@ class SileroVAD(VADBase):
                     onnx=False,
                 )
             else:
-                # Fallback rete con SSL bypass
+                # Network fallback with SSL bypass
                 _orig_ctx = _ssl._create_default_https_context
                 _ssl._create_default_https_context = _ssl._create_unverified_context
                 try:
@@ -128,53 +128,52 @@ class SileroVAD(VADBase):
                     _ssl._create_default_https_context = _orig_ctx
         except Exception as exc:
             raise RuntimeError(
-                f"Impossibile caricare il modello Silero VAD da '{repo}'. "
-                "Verifica la connessione a internet o usa il path locale. "
-                f"Errore originale: {exc}"
+                f"Unable to load the Silero VAD model from '{repo}'. "
+                "Check the internet connection or use the local path. "
+                f"Original error: {exc}"
             ) from exc
 
         self._model = model
-        # utils[0] = get_speech_timestamps, utils[2] = VADIterator, ecc.
+        # utils[0] = get_speech_timestamps, utils[2] = VADIterator, etc.
         self._get_speech_ts = utils[0]
 
     # ------------------------------------------------------------------
-    # Interfaccia VADBase
+    # VADBase interface
     # ------------------------------------------------------------------
 
     def is_speech(self, frame: bytes, samplerate: int) -> bool:
-        """Classifica il frame audio tramite Silero VAD.
+        """Classify audio frame via Silero VAD.
 
         Args:
-            frame:      Chunk di audio grezzo PCM a 16-bit little-endian.
-            samplerate: Frequenza di campionamento in Hz (deve corrispondere a
-                        quella configurata nel costruttore).
+            frame:      Raw PCM 16-bit little-endian audio chunk.
+            samplerate: Sample rate in Hz (must match constructor value).
 
         Returns:
-            True se la confidenza VAD supera la soglia configurata.
+            True if VAD confidence exceeds configured threshold.
 
         Raises:
-            ImportError: Se torch non e' installato (al primo utilizzo).
-            ValueError:  Se samplerate non corrisponde al valore configurato.
+            ImportError: If torch is not installed (on first use).
+            ValueError:  If samplerate does not match configured value.
         """
         if samplerate != self.sample_rate:
             raise ValueError(
-                f"SileroVAD configurato per {self.sample_rate} Hz, "
-                f"ricevuto frame a {samplerate} Hz."
+                f"SileroVAD configured for {self.sample_rate} Hz, "
+                f"got a frame at {samplerate} Hz."
             )
 
-        # Lazy load del modello al primo utilizzo
+        # Lazy model load on first use
         if self._model is None:
             self.load_model()
 
-        torch = self._torch  # gia' importato da load_model()
+        torch = self._torch  # already imported by load_model()
 
-        # Converti bytes PCM 16-bit → tensore float32 in [-1.0, 1.0]
+        # Convert PCM 16-bit bytes → float32 tensor in [-1.0, 1.0]
         num_samples = len(frame) // 2
         samples_i16 = struct.unpack(f"<{num_samples}h", frame)
         audio_tensor = torch.tensor(samples_i16, dtype=torch.float32) / 32768.0
 
-        # Silero richiede ESATTAMENTE sr/31.25 campioni (512 @ 16kHz, 256 @ 8kHz).
-        # Pad o tronca se il frame non ha la dimensione esatta.
+        # Silero requires EXACTLY sr/31.25 samples (512 @ 16kHz, 256 @ 8kHz).
+        # Pad or truncate if frame does not have exact size.
         exact_samples = int(samplerate / 31.25)
         n = audio_tensor.shape[0]
         if n < exact_samples:
@@ -182,7 +181,7 @@ class SileroVAD(VADBase):
         elif n > exact_samples:
             audio_tensor = audio_tensor[:exact_samples]
 
-        # Inferenza: confidenza per il frame singolo
+        # Inference: confidence for single frame
         with torch.no_grad():
             confidence = self._model(audio_tensor, self.sample_rate).item()
 

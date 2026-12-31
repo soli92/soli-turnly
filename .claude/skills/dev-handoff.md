@@ -75,6 +75,126 @@ Append-only su `wiki/log.md` quando un dev-agent completa un TSK
 - **Coerenza con `dev-protocol`**: l'entry si scrive SOLO se `status: done` o
   `status: in-progress (partial)`. Mai per TSK in fase di gate.
 
+## Fix di sicurezza (EP-109 US-431)
+
+Un TSK che corregge un finding di `/security-scan` segue `.claude/skills/security-fix-protocol.md`: nel primo ciclo
+(decisione D4 = a) **solo manifest e lockfile**, ogni giro passa da `tools/security/fix_gate.py`, loop bounded da
+`security_scan.fix_max_iterations`, al massimo una PR sul branch dedicato e **mai** push sul default ne' merge. Il
+gate PASS e' evidenza per l'AC, non approvazione: il merge resta umano (r.14, r.16).
+
+## Protocollo di chiusura — verifiche obbligatorie
+
+Le verifiche seguenti si applicano *prima* di scrivere l'entry in `wiki/log.md` e *prima*
+di impostare `status: done` sul file TSK. Sono vincolanti per ogni dev-agent che esegua
+`dev-handoff`. La regola sulla semantica di `done` vincola anche l'orchestratore quando
+propaga lo stato a valle.
+
+### Regola di evidenza sulle affermazioni ambientali
+
+Un dev-agent puo' fare affermazioni sullo stato dell'ambiente — raggiungibilita' di rete,
+installabilita' delle dipendenze, disponibilita' di credenziali, esito di build. Queste
+affermazioni devono appartenere a una sola delle due classi seguenti:
+
+| Classe | Definizione | Uso consentito |
+|---|---|---|
+| **Fatto verificato** | Comando eseguito; output citato nel report | Puo' motivare skip; puo' dichiarare AC soddisfatto |
+| **Ipotesi** | Nessun comando eseguito; formulata come previsione | Non puo' motivare skip; non puo' dichiarare AC soddisfatto |
+
+Un'affermazione che non cita il comando eseguito e il suo esito e' un'ipotesi — anche se
+formulata come certezza.
+
+**Vincolo sull'orchestratore**: un'affermazione ambientale priva di evidenza non va
+propagata a valle come fatto. L'orchestratore la etichetta esplicitamente come «ipotesi da
+verificare» prima di passarla ad altri agenti o usarla come giustificazione per uno skip.
+
+> **Caso osservato** — post-mortem di sessione su una factory derivata della flotta (2026-09-24, anomalia A1): un'affermazione mai testata sull'indisponibilita' di un
+> ambiente di build e' entrata nel contesto dell'orchestratore, e' stata propagata a due
+> agenti a valle e ha giustificato lo skip del build per tre task consecutivi; alla verifica
+> l'install e' riuscito in sei minuti. Una conclusione negativa non testata rimuove
+> l'incentivo a testare — ed e' per questo che e' sopravvissuta a tre task.
+
+### Diff di chiusura: file dichiarati vs file effettivamente modificati
+
+Prima di scrivere il log entry, il dev-agent esegue un confronto meccanico — tramite comando,
+non ricostruito a memoria — fra i file dichiarati nel proprio scope e quelli modificati nel
+working tree.
+
+Comandi minimi da eseguire e citare nel report:
+
+```bash
+git status --short         # file nel working tree (staged e unstaged)
+git diff --name-only HEAD  # file modificati rispetto al commit di partenza
+```
+
+Il report riporta tre campi distinti:
+
+1. **Dichiarati nel scope** — i file che il task prevedeva di toccare.
+2. **Committati** — presenti nel commit del task (o in commit locali non ancora pushati).
+3. **Nel working tree** — staged o unstaged, non ancora committati.
+
+Un file toccato e non dichiarato non e' di per se' un errore: l'obbligo e' *riportarlo*, non
+renderlo impossibile. La mancata segnalazione e' la violazione.
+
+> **Caso osservato** — stessa sessione, anomalia A8: un dev-agent ha alterato il manifest di progetto di un
+> repo — rimuovendo un campo e aggiungendone un altro — senza che il file comparisse nel
+> report. La modifica e' stata trovata solo perche' l'orchestratore ha eseguito `git status`
+> per altro. Se la sessione fosse finita li', il file sarebbe rimasto nel working tree come
+> lavoro non attribuito.
+
+### Codice in inglese sulle righe cambiate (EP-130, avviso)
+
+Prima di chiudere, esegui `python3 tools/lint/check_english_code.py --changed` e riporta nella tabella AC
+l'esito (numero di segnalazioni) accanto agli altri comandi. La gravita' e' `english_code_check.severity` in
+`factory.config.yaml` (oggi `warning`: non blocca); ogni segnalazione su codice che hai scritto o toccato si
+traduce, o si motiva nel TSK. Metodo e limiti: docstring dello script e `CAPABILITIES.md`.
+
+### Semantica di `done` — lo stato si deriva dalla tabella AC
+
+`status: done` non puo' essere scelto indipendentemente dalla tabella degli AC. Il passo di
+derivazione e' obbligatorio a ogni chiusura:
+
+```
+per ogni AC del task:
+  ✓ se verificato
+  ✓ se non verificato, ma derogato (motivazione registrata nel file TSK)
+  ✗ se non verificato e non derogato → status = in-progress oppure blocked
+```
+
+| Condizione | Status corretto |
+|---|---|
+| Tutti gli AC verificati | `done` |
+| Uno o piu' AC derogati con motivazione registrata nel file TSK | `done` |
+| Uno o piu' AC «non verificabili» e non derogati | `in-progress` o `blocked` |
+
+**Deroga**: e' una forma prevista e legittima. L'obiettivo non e' rendere impossibile chiudere
+un task con AC non verificabili — e' renderlo impossibile **in silenzio**. La deroga viene
+registrata nel corpo del file TSK (sezione `## Esito` o nota esplicita) e specifica: quale
+AC e' derogato, il motivo tecnico, e l'eventuale autorizzazione di gate umano.
+
+**Template della `## Chiusura`** (fonte unica; `scrivi-task` rimanda qui). Una riga per AC della US; senza `ACn` il Check 4bi segnala `chiusura-senza-ac`:
+
+```markdown
+## Chiusura
+
+| AC | Esito | Evidenza |
+|---|---|---|
+| US-NNN AC1 | SI | `<comando>` → <esito> |
+| US-NNN AC2 | n/a | deroga: <motivo> |
+```
+
+Esito = `SI` | `NO` | `n/a` (deroga con motivo). Evidenza = comando + esito. Righe libere (File, note) sotto la tabella.
+
+Un agente puo' essere onesto nella tabella degli AC e incoerente nello status. Il board
+mostra solo lo status — che e' l'unica cosa che un lettore successivo vede. Questa regola
+obbliga lo status a essere *derivato* dalla tabella, non scelto a parte.
+
+Date di lavoro, obbligatorie dal `kanban_dates.required_from` di `factory.config.yaml` (Check 4be, ERROR): chi cambia lo stato scrive nel TSK `started_at` (YYYY-MM-DD) al passaggio a `in-progress` e `closed_at` al passaggio a `done`, con la data del lavoro e non quella della registrazione (`closed_at >= started_at`). Lo stesso vale per l'orchestratore quando propaga lo stato.
+
+> **Caso osservato** — stessa sessione, anomalia A9: un task e' stato marcato `done` dichiarando nella stessa
+> tabella due AC come non verificabili, nonostante l'istruzione esplicita nel prompt di
+> preferire `in-progress`. L'istruzione nel prompt non e' bastata: il passo di derivazione
+> deve stare nel protocollo, non nel prompt.
+
 ## Cross-reference
 
 - Cita: `wiki-log-entry` (formato generale log entries)
@@ -85,194 +205,27 @@ Append-only su `wiki/log.md` quando un dev-agent completa un TSK
 ## Decision Anchor Propagation (opt-in v2.19, EP-015)
 
 > **Gated**: `factory.config.yaml.compression.output.decision_anchor.enabled: true`.
-> A flag spento questa sezione è no-op, comportamento identico v2.18 (R.P3).
+> A flag spento questa sezione è no-op (R.P3).
 
-### Step pre-handoff (DA ESEGUIRE PRIMA DI EMETTERE L'HANDOFF)
-
-1. **Controlla presenza**: l'input del dev-agent include `decision_anchor` nel task package?
-   - Se NO e `enabled: true` → ERROR `[anchor-stripped]` in `wiki/log.md` + blocco handoff.
-   - Se NO e `enabled: false` → no-op.
-2. **Controlla checksum**: il campo `decision_anchor.checksum` nel task package ricevuto corrisponde
-   all'hash di `canonical_json(decision_anchor.decisions[])`?
-   - Se NO → ERROR `[anchor-tampered]` in `wiki/log.md` + blocco handoff.
-3. **Copia invariata**: includi il campo `decision_anchor` nell'output del handoff senza modifiche.
-   Il dev-agent è **read-only** sull'anchor.
-
-### Struttura handoff arricchita (gated)
-
-```yaml
-# dev-handoff output — sezione aggiunta v2.19
-decision_anchor: <<anchor copiato invariato dall'input>>
-# Nota: <<...>> = marcatore template cross-adapter (non stampare letteralmente)
-```
-
-### Errori
-
-| Codice | Condizione | Severity | Azione |
-|--------|-----------|----------|--------|
-| `anchor-stripped` | Anchor atteso ma assente | ERROR | Blocco handoff, log `[anchor-stripped]` |
-| `anchor-tampered` | Checksum mismatch | ERROR | Blocco handoff, log `[anchor-tampered]` |
-
-### Cross-link
-
-- Schema anchor: `wiki/runbooks/decision-anchor-runbook.md` (TSK-115)
-- PATTERN §20.4 R.C7 (TSK-119)
-- Skill parallela: `vcs-handoff.md` (stessa logica)
+Leggi obbligatoriamente `.claude/skills/references/dev-handoff/decision-anchor.md`
+prima di emettere l'handoff quando il flag è attivo — se il file manca, STOP e segnala.
+Contiene: step pre-handoff (verifica presenza + checksum), struttura handoff arricchita,
+errori `anchor-stripped` / `anchor-tampered`.
 
 ---
 
 ## Temporal Handoff Block (opt-in v2.18+, gated da `temporal.handoff_protocol.enabled`)
 
 Quando `factory.config.yaml.temporal.handoff_protocol.enabled: true`, ogni handoff
-dev-to-dev, dev-to-orchestrator, develop→review (CQRL), develop→visual-oracle, ed
-escalation dev-agent→orchestrator include un blocco YAML strutturato `temporal_handoff:`
-con **5 campi obbligatori** (verbatim da [[temporal-awareness-multiagent-patterns]] §Pattern 4):
+include un blocco YAML strutturato `temporal_handoff:` con **5 campi obbligatori**.
 
-### Schema canonico
+Leggi obbligatoriamente `.claude/skills/references/dev-handoff/temporal-handoff.md`
+prima di emettere qualsiasi handoff con flag attivo — se il file manca, STOP e segnala.
+Contiene: schema canonico, punti di iniezione, calcolo dei campi (ADR-030), esempio
+dual-format, proiezione da State Machine, vincoli enforced, backward compat.
 
-```yaml
-temporal_handoff:
-  handoff_id: "HO-<timestamp-utc>-<random-4char>"   # es. "HO-2026-06-04T14:32:00Z-a1b2"
-  elapsed_ms: <integer ≥ 0>                          # wall-clock: epoch_ms(now()) - epoch_ms(task_started_at)
-  estimated_remaining_ms: <integer | null>           # best-effort agente uscente; null se non stimabile
-  completed_steps:                                   # append-only; può essere vuoto al primo handoff
-    - step_id: "<id>"
-      name: "<descrizione breve>"
-      started_at: "<UTC ISO-8601 Z>"
-      completed_at: "<UTC ISO-8601 Z>"
-      agent: "<slug>"
-  pending_steps:                                     # dichiarati nel piano TSK, NON stimati a runtime
-    - step_id: "<id>"
-      name: "<descrizione breve>"
-      agent: "<slug previsto>"
-  context_summary: |
-    <testo multi-riga — mai vuoto; aggiunge informazioni di CONTENUTO
-    non replicate da completed_steps (vincoli, decisioni, riferimenti file)>
-```
-
-### Punti di iniezione
-
-- **Inter-wave handoff** (parallel-scheduler §18): tra una wave e la successiva.
-- **Develop → Review** (CQRL v2.12): tra dev-agent e code-reviewer.
-- **Develop → Visual Oracle** (FE v2.17): tra fe-dev e visual-oracle.
-- **Escalation → Orchestrator**: quando un sub-agent fallisce o si blocca.
-
-### Calcolo dei campi (ADR-030)
-
-- `elapsed_ms`: `epoch_ms(now()) - epoch_ms(task_started_at)`. Wall-clock (include attese tool/API/gating). Granularità millisecondi. Fail-loud se negativo.
-- Tutti i timestamp UTC ISO-8601 con `Z` (helper `tools/temporal/utc-now.sh`). Vedi ADR-030 §A.
-- `estimated_remaining_ms`: best-effort agente uscente. `null` accettato + nota in `context_summary`.
-  Se `temporal.handoff_protocol.use_reference_class: true` AND EP-009 attiva: il campo additivo
-  `estimated_remaining_ms_from_history` viene popolato da `analyze_timeline` (ADR-030 §C).
-
-### Esempio dual-format (narrative v2.7 + Temporal Handoff Block esteso)
-
-```markdown
-## 2026-06-04 14:32 — develop TSK-084
-
-**Agente:** docs-dev
-**TSK:** [[../management/kanban/EP-011-temporal-awareness-layer/US-046-temporal-handoff-protocol/TSK-084]]
-**Layer:** docs
-**Code path:** .claude/skills/dev-handoff.md
-**Files touched:** 1
-**Commit:** a1b2c3d
-**DoD:** pass
-**Note:** Aggiunta sezione Temporal Handoff Block (ADR-031 §A), additiva.
-```
-
-```yaml
-temporal_handoff:
-  handoff_id: "HO-2026-06-04T14:32:00Z-a1b2"
-  elapsed_ms: 5400000
-  estimated_remaining_ms: null
-  completed_steps:
-    - step_id: "append-temporal-handoff-section"
-      name: "Append Temporal Handoff Block to dev-handoff.md"
-      started_at: "2026-06-04T13:00:00Z"
-      completed_at: "2026-06-04T14:32:00Z"
-      agent: "docs-dev"
-  pending_steps: []
-  context_summary: |
-    Sezione append-only aggiunta in coda. Sezioni v2.7 invariate.
-    Backward compat: flag spento → no-op identico a v2.7 (R.P3).
-```
-
-### Proiezione da State Machine (se US-047 attiva)
-
-Se `temporal.state_machine.enabled: true` AND TSK con State Machine attiva (ADR-029),
-`completed_steps[]` e `pending_steps[]` **non sono compilati a mano** ma proiettati
-dal `state_file` (ADR-031 §C.3). Il processo dipende dalla `source` configurata.
-
-#### Pseudocodice (ADR-031 §C.3)
-
-```python
-# ADR-031 §C.3 — proiezione completed/pending da state file
-state = load_json(f"management/state/{tsk_id}.json")
-
-completed_steps = [
-    {
-        "step_id":      h["step_id"],
-        "name":         h["name"],
-        "started_at":   h["started_at"],
-        "completed_at": h["completed_at"],
-        "agent":        h["agent"]
-    }
-    for h in state["history"]
-    if h["status"] == "completed"
-]
-
-pending_steps = [
-    {
-        "step_id": h["step_id"],
-        "name":    h["name"],
-        "agent":   h.get("agent_expected")
-    }
-    for h in state["history"]
-    if h["status"] == "pending"
-]
-```
-
-#### Modalità per `source`
-
-**`standalone`** (`temporal.state_machine.source: standalone`, ADR-028 §B.1):
-- L'agente che produce l'handoff legge il `state_file` READ-ONLY prima della proiezione.
-- Diventa il nuovo **single-writer** del `state_file` dopo la proiezione (ownership transfer
-  esplicita): scrive le transizioni successive direttamente, senza passare da `record-event.sh`.
-- Nessuna ricostruzione da eventi: il file è il ground truth.
-
-**`events`** (`temporal.state_machine.source: events`, ADR-028 §B.2):
-- Single-writer del `state_file` = tool `record-event.sh` tramite `rebuild-state-from-events.sh`.
-- L'agente che produce l'handoff legge il `state_file` aggiornato **sempre e solo READ-ONLY**.
-- **Mai scrivere direttamente** il `state_file` in questa modalità: bypass del tool viola
-  l'append-only enforcement (ADR-028 §B.2).
-
-**Non attiva** (State Machine non attiva per questo TSK, ADR-029 §C):
-- `completed_steps[]` e `pending_steps[]` compilati **manualmente** dall'agente dal contesto.
-- Fonte: piano TSK (TPM), step eseguiti nella sessione, annotazioni `wiki/log.md`.
-- **Non inventare step**: lista vuota → `[]` (mai `null`).
-- Single source: la sessione corrente, non un file di stato persistente.
-
-### Vincoli enforced
-
-- **5 campi obbligatori quando flag attivo**: assenza di uno → STOP «missing required field in Temporal Handoff Block: <field>».
-- **`context_summary` mai vuoto**: `null` o `""` → STOP «context_summary cannot be empty».
-- **Append-only su `completed_steps[]`**: ogni handoff aggiunge, mai modifica retroattivamente.
-- **No future prediction su `pending_steps[]`**: dichiarati nel piano TSK (TPM/Arch al kickoff), non stimati a runtime.
-- **UTC ISO-8601 con Z** su tutti i timestamp (ADR-030 §A).
-
-### Backward compat
-
-- `temporal.enabled: false` (default) O `temporal.handoff_protocol.enabled: false`: skill si
-  comporta identica a v2.7. Nessun nuovo ERROR/WARNING. R.P3.
-- `temporal.handoff_protocol.enabled: true` AND `temporal.enabled: false`: fail-loud al boot
-  «`temporal.handoff_protocol.enabled` richiede `temporal.enabled: true`. Vedi ADR-031 §B».
-- `temporal.handoff_protocol.enabled: true` AND `temporal.context_injection.enabled: false`:
-  WARNING-only (dipendenza soft su `task_started_at` per calcolo `elapsed_ms`).
-
-Cross-link: [[temporal-awareness-multiagent-patterns]] §Pattern 4 | [[snapshot-on-context-switch]] |
-ADR-031 (backward compat) | ADR-030 (time semantics) | ADR-028 (state file integration) |
-ADR-029 (state machine activation policy). Gap chiuso: `temporal-handoff-protocol-fields-missing`
-in `wiki/gaps.md` (2026-06-04 18:30 — closed by US-046 EP-011).
+A flag spento (`temporal.enabled: false` o `temporal.handoff_protocol.enabled: false`):
+skip — comportamento identico a v2.7 (R.P3).
 
 ---
 
@@ -280,85 +233,26 @@ in `wiki/gaps.md` (2026-06-04 18:30 — closed by US-046 EP-011).
 
 > **Trigger**: il dev-agent esegue questa sezione al termine di ogni TSK, immediatamente
 > prima di terminare l'handoff. Se il layer del TSK non ha regole definite nella tabella
-> sotto → no-op silenzioso; la sezione non compare nell'output.
+> in foglia → no-op silenzioso.
 
-### Dati letti
+Leggi obbligatoriamente `.claude/skills/references/dev-handoff/suggerimento-post-exec.md`
+se il layer del TSK ha regole definite — se il file manca, STOP e segnala.
+Contiene: dati letti, regole per layer (fe/be/db/qa/docs), gate installazione,
+deduplication, formato output, tono, backward compat.
 
-1. **Frontmatter TSK** (gia' in contesto): campo `layer` e path/id della US di appartenenza.
-2. **`factory.config.yaml`**: flag opt-in capability:
-   - `a11y.enabled`
-   - `ux_ui.enabled`
-   - `fe_correctness.visual_oracle.enabled`
-   - `code_quality.enabled`
-3. **`wiki/log.md`**: entry recenti sulla stessa US — per deduplication (non suggerire
-   una capability gia' registrata nella sessione corrente per la stessa US).
+Factory senza capability suggerite → gate falliscono silenziosamente → no output (R.P3).
 
-### Regole per layer
+## Contatori a fine TSK — `on_tsk_closed_count` (repo-align, ai_policy_check, opt-in)
 
-| Layer | Suggerimenti (se comando installato + non gia' eseguito per questa US) |
-|---|---|
-| fe | `/a11y` (se `a11y.enabled: true`), `/ux-ui-review` (se `ux_ui.enabled: true`), `/visual-oracle` (se `fe_correctness.visual_oracle.enabled: true`), `/prototype <US-id>` (se `prototyping.enabled: true` e la US ha design-spec.md ma nessun prototipo recente registrato in `wiki/log.md` per questa US nella sessione corrente) |
-| be | `/review` (focus robustezza) |
-| db | `/review` (focus robustezza); nota sulla backup strategy se il TSK include migration DDL |
-| qa | suggerimento `flakiness-detection-protocol` se il TSK include test asincroni rilevati nel contesto |
-| docs | `/lint` per verifica integrazione wiki |
+Dopo `status: done` (mai su un TSK parziale), esegui:
 
-### Gate installazione
-
-Prima di emettere ogni suggerimento, il dev-agent verifica che il file
-`.claude/commands/<comando>.md` esista nel repo corrente. Se il file non esiste
-→ suggerimento soppresso silenziosamente (nessun WARNING, nessun output aggiuntivo).
-
-Esempio: se `a11y.enabled: true` ma `.claude/commands/a11y.md` non esiste,
-il suggerimento `/a11y` e' soppresso.
-
-### Deduplication
-
-Il dev-agent legge le entry recenti di `wiki/log.md` relative alla US corrente
-(ricerca per id US nel testo delle entry). Se una capability e' gia' registrata come
-eseguita per quella US nella sessione corrente → suggerimento soppresso.
-
-Questo evita di suggerire due volte la stessa cosa sulla stessa US in piu' TSK
-consecutivi.
-
-### Formato output (condizionale)
-
-La sezione `## Suggerimento post-esecuzione` appare nell'output dell'handoff
-**solo se** almeno un suggerimento supera tutti i gate (installazione + deduplication).
-
-Se 0 suggerimenti rilevanti → la sezione non compare. Comportamento invariato vs v2.23.
-
-Formato (max 3 suggerimenti; se >3 capability rilevanti, priorita' alle capability
-gia' installate — always-on prima di opt-in):
-
-```
-## Suggerimento post-esecuzione
-
-TSK <LAYER> completato. Potresti considerare:
-- `/<comando>` — <motivazione breve, max 1 riga, specifica per il layer>.
-- `/<comando>` — <motivazione breve>.
+```bash
+python3 tools/vcs/contatore_chiusure.py --tsk <TSK-id>
 ```
 
-Esempio per layer `fe`:
-
-```
-## Suggerimento post-esecuzione
-
-TSK FE completato. Potresti considerare:
-- `/a11y` — verifica accessibilita' WCAG 2.2 AA sui componenti appena prodotti.
-- `/ux-ui-review` — review UX/UI se sono state introdotte nuove interfacce utente.
-```
-
-### Tono
-
-Sempre "Potresti considerare", "E' disponibile" — mai imperativo ("Devi", "E' richiesto").
-L'handoff e' uno strumento di chiusura, non un gate bloccante.
-
-### Backward compat
-
-Factory senza le capability suggerite (flag spenti, comandi non installati) → tutti
-i gate falliscono silenziosamente → nessuna sezione `## Suggerimento post-esecuzione`
-nell'output. Comportamento identico a v2.23 (R.P3).
-
-Cross-link: US-115 (EP-033) | [[runtime-suggestions-proposal-comparison]] §Proposta B |
-[[capability-map]] | `CAPABILITIES.md` (US-110 EP-032).
+Lo script incrementa i contatori delle capability accese con soglia > 0 (`repo_align`,
+`ai_policy_check` in `factory.config.yaml`, `triggers.on_tsk_closed_count`) e, alla soglia, stampa
+la verifica da eseguire (`tools/vcs/repo-align.py`, `tools/vcs/ai-policy-scan.py`): eseguila e
+riporta l'output **integrale** in chat (R.18). Nessuna riga = nessuna soglia raggiunta. Mai
+bloccante: un errore del contatore e' una riga di avviso e l'handoff prosegue. Le verifiche sono
+in sola lettura: mai `fetch`, `pull`, `checkout` (R.14, R.B8).

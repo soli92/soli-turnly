@@ -1,13 +1,13 @@
 """
-voice/config.py — VoiceConfig: lettura lazy della sezione voice_channel: da factory.config.yaml.
+voice/config.py — VoiceConfig: lazy read of the voice_channel: section from factory.config.yaml.
 
-Nessun import di dipendenze audio/STT/TTS a livello di modulo.
-Le dipendenze sounddevice, faster_whisper, piper sono importate lazily solo
-nei sottomoduli che le utilizzano (audio/, stt/, tts/).
+No audio/STT/TTS dependency imports at module level.
+Dependencies sounddevice, faster_whisper, piper are imported lazily only
+in submodules that use them (audio/, stt/, tts/).
 
 Uso:
     from voice.config import load_config
-    cfg = load_config()          # cerca factory.config.yaml dalla cwd
+    cfg = load_config()          # search for factory.config.yaml from cwd
     cfg = load_config("/path/factory.config.yaml")
 
 Campi validati da from_factory_config:
@@ -15,38 +15,47 @@ Campi validati da from_factory_config:
     - phase: int in {1, 2, 3, 4}
     - log_level: str in {'DEBUG', 'INFO', 'WARNING'}
 
-Comportamento no-op (US-146 AC2):
-    Quando enabled=False la funzione restituisce VoiceConfig con enabled=False.
-    Nessun modulo voice/ importa sounddevice, faster_whisper o piper —
-    la factory funziona esattamente come prima di EP-041.
+No-op behavior (US-146 AC2):
+    When enabled=False the function returns VoiceConfig with enabled=False.
+    No voice/ module imports sounddevice, faster_whisper or piper —
+    the factory works exactly as before EP-041.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
-# Valori ammessi per i campi validati
+# Allowed values for validated fields
 _VALID_PHASES: frozenset[int] = frozenset({1, 2, 3, 4})
 _VALID_LOG_LEVELS: frozenset[str] = frozenset({"DEBUG", "INFO", "WARNING"})
 
+DEFAULT_TTS_VOICE = "it_IT-paola-medium"
+
+# Per-machine TTS settings (which voice is downloaded, and where) live outside the
+# shared factory.config.yaml: a gitignored KEY=VALUE file at the factory root.
+LOCAL_ENV_FILE = ".env.voice-local"
+ENV_VOICE = "PIPER_VOICE"
+ENV_MODEL_DIR = "PIPER_MODEL_DIR"
+
 
 # ---------------------------------------------------------------------------
-# Sub-dataclass per ogni blocco annidato dello schema voice_channel:
+# Sub-dataclass for each nested block of the voice_channel: schema
 # ---------------------------------------------------------------------------
 
 @dataclass
 class STTConfig:
-    """Configurazione Speech-To-Text (faster-whisper)."""
+    """Speech-To-Text configuration (faster-whisper)."""
     provider: str = "faster-whisper"
-    model: str = "medium"      # "tiny"|"base"|"small"|"medium"|"large" — default "medium" per produzione; usare "small" su hardware CPU-only con RAM < 8GB
+    model: str = "medium"      # "tiny"|"base"|"small"|"medium"|"large" — default "medium" for production; use "small" on CPU-only hardware with RAM < 8GB
     language: str = "it"
     no_speech_prob_threshold: float = 0.6
-    # compression_ratio_threshold: soglia OpenAI Whisper (default upstream).
-    # Calibrazione 2026-07-10 su modello medium, 5 campioni parlato reale italiano:
-    #   cr osservato = 0.50–0.53 (media 0.524) → margine 4.5x rispetto a 2.4.
-    # Testo allucinato ripetitivo produce cr >> 1.0 (tipicamente 3–8+).
-    # Soglia 2.4 è conservativa e validata: nessun falso positivo atteso su parlato breve.
+    # compression_ratio_threshold: OpenAI Whisper threshold (upstream default).
+    # Calibration 2026-07-10 on medium model, 5 real Italian speech samples:
+    #   observed cr = 0.50–0.53 (avg 0.524) → 4.5x margin vs 2.4.
+    # Repetitive hallucinated text produces cr >> 1.0 (typically 3–8+).
+    # Threshold 2.4 is conservative and validated: no false positives expected on short speech.
     compression_ratio_threshold: float = 2.4
 
     @classmethod
@@ -62,17 +71,18 @@ class STTConfig:
 
 @dataclass
 class TTSConfig:
-    """Configurazione Text-To-Speech (piper-tts)."""
+    """Text-To-Speech configuration (piper-tts)."""
     provider: str = "piper-tts"
-    voice: str = "it_IT-riccardo-medium"
-    model_dir: Optional[str] = None  # override PIPER_MODEL_DIR
-    playing_watchdog_s: int = 10     # Timeout reset flag tts_playing su TTS error (US-166 AC6)
+    # Default must exist in the rhasspy/piper-voices catalogue: riccardo ships only x_low.
+    voice: str = DEFAULT_TTS_VOICE
+    model_dir: Optional[str] = None  # per-machine values: see apply_local_overrides()
+    playing_watchdog_s: int = 10     # Timeout to reset tts_playing flag on TTS error (US-166 AC6)
 
     @classmethod
     def from_dict(cls, d: dict) -> "TTSConfig":
         return cls(
             provider=str(d.get("provider", "piper-tts")),
-            voice=str(d.get("voice", "it_IT-riccardo-medium")),
+            voice=str(d.get("voice") or DEFAULT_TTS_VOICE),
             model_dir=d.get("model_dir") or None,
             playing_watchdog_s=int(d.get("playing_watchdog_s", 10)),
         )
@@ -80,7 +90,7 @@ class TTSConfig:
 
 @dataclass
 class AudioConfig:
-    """Selezione dispositivi audio hardware (null = default di sistema)."""
+    """Hardware audio device selection (null = system default)."""
     input_device: Optional[str] = None
     output_device: Optional[str] = None
 
@@ -94,11 +104,11 @@ class AudioConfig:
 
 @dataclass
 class VADConfig:
-    """Voice Activity Detection — endpointing e mani-libere (Fase 2+)."""
+    """Voice Activity Detection — endpointing and hands-free (Phase 2+)."""
     provider: str = "silero-vad"
-    threshold: float = 0.5          # soglia base in stato CATTURA
-    endpoint_silence_ms: int = 700  # silenzio (ms) per chiusura turno (500-800 ms)
-    debounce_ms: int = 700          # finestra debounce VAD (ms) — US-155; 700ms per utterance pedagogiche lente (TSK-395)
+    threshold: float = 0.5          # base threshold in CATTURA state
+    endpoint_silence_ms: int = 700  # silence (ms) for turn end (500-800 ms)
+    debounce_ms: int = 700          # VAD debounce window (ms) — US-155; 700ms for slow pedagogical utterances (TSK-395)
 
     @classmethod
     def from_dict(cls, d: dict) -> "VADConfig":
@@ -112,9 +122,9 @@ class VADConfig:
 
 @dataclass
 class BargeInConfig:
-    """Barge-in (interrompibilita' TTS — Fase 3, US-144 AC6). Disabled in Fase 1/2."""
+    """Barge-in (TTS interruptibility — Phase 3, US-144 AC6). Disabled in Phase 1/2."""
     enabled: bool = False
-    vad_threshold: float = 0.7  # soglia VAD in stato PARLATO (override VADConfig.threshold)
+    vad_threshold: float = 0.7  # VAD threshold in PARLATO state (overrides VADConfig.threshold)
 
     @classmethod
     def from_dict(cls, d: dict) -> "BargeInConfig":
@@ -126,7 +136,7 @@ class BargeInConfig:
 
 @dataclass
 class AECConfig:
-    """Acoustic Echo Cancellation (Fase 4, US-147 AC2). Opzionale con cuffie (AC4)."""
+    """Acoustic Echo Cancellation (Phase 4, US-147 AC2). Optional with headphones (AC4)."""
     enabled: bool = False
     provider: str = "webrtc-apm"  # webrtc-apm | speexdsp | noisereduce
 
@@ -140,14 +150,15 @@ class AECConfig:
 
 @dataclass
 class WakeWordConfig:
-    """Wake word detection (openWakeWord, opt-in). Fallback a PTT se disabled."""
+    """Wake word detection (openWakeWord, opt-in). Falls back to PTT if disabled."""
     enabled: bool = False
-    keyword: str = "prometeus"          # parola chiave di attivazione
-    sensitivity: float = 0.5           # soglia cosine similarity (0.0–1.0)
-    samples_dir: str = "voice/wake_word_samples"  # directory sample WAV per keyword
-    listen_chunk_ms: int = 100         # durata chunk audio in ascolto continuo (ms)
-    min_detections: int = 2            # chunk consecutivi positivi per confermare (debounce)
-    filter_threshold: int = 3          # distanza Levenshtein max per filtro primo turno (US-156)
+    keyword: str = "prometeus"          # activation keyword
+    sensitivity: float = 0.5           # cosine similarity threshold (0.0–1.0)
+    samples_dir: str = "voice/wake_word_samples"  # WAV sample directory for each keyword
+    listen_chunk_ms: int = 100         # audio chunk duration in continuous listen (ms)
+    min_detections: int = 2            # consecutive positive chunks to confirm (debounce)
+    filter_threshold: int = 3          # max Levenshtein distance for first-turn filter (US-156)
+    soglia_dtw: Optional[float] = None  # distanza DTW (TSK-1233); None = PROVISIONAL_DTW_THRESHOLD
 
     @classmethod
     def from_dict(cls, d: dict) -> "WakeWordConfig":
@@ -159,20 +170,59 @@ class WakeWordConfig:
             listen_chunk_ms=int(d.get("listen_chunk_ms", 100)),
             min_detections=int(d.get("min_detections", 2)),
             filter_threshold=int(d.get("filter_threshold", 3)),
+            soglia_dtw=None if d.get("soglia_dtw") is None else float(d["soglia_dtw"]),
         )
 
 
 @dataclass
 class CaptureConfig:
-    """Timer di safety per il loop CATTURA (US-168 C4)."""
-    onset_timeout_s: int = 5    # Abort turno se nessun onset VAD entro N s (valutato a ogni frame)
-    max_duration_s: int = 30    # Cap hard cattura → IDLE con WARNING (mai TRASCRIZIONE)
+    """Safety timers for the CATTURA loop (US-168 C4)."""
+    onset_timeout_s: int = 5    # Abort turn if no VAD onset within N s (evaluated each frame)
+    max_duration_s: int = 30    # Hard capture cap → IDLE with WARNING (never TRASCRIZIONE)
 
     @classmethod
     def from_dict(cls, d: dict) -> "CaptureConfig":
         return cls(
             onset_timeout_s=int(d.get("onset_timeout_s", 5)),
             max_duration_s=int(d.get("max_duration_s", 30)),
+        )
+
+
+DEFAULT_REVIEW_TRANSCRIPT_DIR = "~/.local/share/soli-voice/review/"
+
+
+@dataclass
+class ReviewConfig:
+    """Review mode (continuous listening + local transcript). Off by default: turn channel unchanged."""
+    enabled: bool = False
+    transcript_dir: str = DEFAULT_REVIEW_TRANSCRIPT_DIR  # must live outside any git repo
+    claude_bin: str = ""  # path of the `claude` executable; empty = look it up in PATH
+    modello: str = ""  # `claude -p` model for the extractor and navigation; empty = the CLI default
+    consent_phrase: str = ""  # notice spoken at startup; empty = FRASE_CONSENSO (TSK-1215)
+    blocco_minuti: float = 5  # minutes between two runs of the extractor (N)
+    pausa_blocco_s: float = 30  # seconds of pause after which the extractor starts without waiting for N (M)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ReviewConfig":
+        enabled = d.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise TypeError(
+                f"voice_channel.review.enabled must be a bool, got: {type(enabled).__name__!r}"
+            )
+        def positive(key: str, default: float) -> float:
+            v = d.get(key, default)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+                raise ValueError(f"voice_channel.review.{key} must be a number > 0, got: {v!r}")
+            return v
+
+        return cls(
+            enabled=enabled,
+            blocco_minuti=positive("blocco_minuti", 5),
+            pausa_blocco_s=positive("pausa_blocco_s", 30),
+            transcript_dir=str(d.get("transcript_dir") or DEFAULT_REVIEW_TRANSCRIPT_DIR),
+            claude_bin=str(d.get("claude_bin") or ""),
+            modello=str(d.get("modello") or ""),
+            consent_phrase=str(d.get("consent_phrase") or "").strip(),
         )
 
 
@@ -187,36 +237,36 @@ _DEFAULT_CLAUDE_CODE_ALLOWED_TOOLS = (
 
 @dataclass
 class RuntimeConfig:
-    """Configurazione del runtime LLM (provider + parametri per-adapter)."""
+    """LLM runtime configuration (provider + per-adapter parameters)."""
     provider: str = "anthropic"       # anthropic | ollama | mock | claude-code
     llm_model: str = "claude-sonnet-4-6"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
-    # --- Campi claude-code adapter ---
-    claude_code_bin: str = ""         # percorso esplicito (auto-detect se vuoto)
-    claude_code_timeout: int = 120    # secondi max attesa risposta
-    claude_code_max_spoken: int = 500 # caratteri max sintetizzati via TTS
+    # --- claude-code adapter fields ---
+    claude_code_bin: str = ""         # explicit path (auto-detect if empty)
+    claude_code_timeout: int = 120    # max seconds waiting for response
+    claude_code_max_spoken: int = 500 # max characters synthesized via TTS
     claude_code_allowed_tools: str = _DEFAULT_CLAUDE_CODE_ALLOWED_TOOLS
-    claude_code_model: str = ""       # "" = usa il default di Claude Code
-    # --- Campi cursor adapter ---
-    cursor_rules_dir: str = ".cursor/rules"   # path relativo alla factory root
-    cursor_max_rules_chars: int = 8000        # budget caratteri regole nel system prompt
-    # --- Campi file-pipe adapter (US-158) ---
-    pipe_poll_ms: int = 100        # ms intervallo polling fallback (watchdog non disponibile); via nominale: event-driven
-    pipe_timeout: int = 180        # timeout totale submit() in secondi
-    # --- Campi liveness check file-pipe (US-167) ---
-    liveness_check: bool = True          # Fail-fast attivo per file-pipe (cambio deliberato D3)
+    claude_code_model: str = ""       # "" = use Claude Code default
+    # --- cursor adapter fields ---
+    cursor_rules_dir: str = ".cursor/rules"   # path relative to factory root
+    cursor_max_rules_chars: int = 8000        # character budget for rules in system prompt
+    # --- file-pipe adapter fields (US-158) ---
+    pipe_poll_ms: int = 100        # ms fallback polling interval (watchdog unavailable); nominal path: event-driven
+    pipe_timeout: int = 180        # total submit() timeout in seconds
+    # --- file-pipe liveness check fields (US-167) ---
+    liveness_check: bool = True          # Fail-fast active for file-pipe (deliberate change D3)
     consumer_alive_path: Optional[str] = None  # None → CONSUMER_ALIVE da side_channel.py
-    consumer_alive_ttl_s: int = 10       # Finestra freschezza heartbeat TTL (secondi)
-    not_connected_message: str = "Nessuna sessione connessa."  # Feedback audio TTS AC4
+    consumer_alive_ttl_s: int = 10       # Heartbeat freshness TTL window (seconds)
+    not_connected_message: str = "Nessuna sessione connessa."  # TTS audio feedback AC4
 
     @classmethod
     def from_dict(cls, d: dict) -> "RuntimeConfig":
         provider = str(d.get("provider", "anthropic")).lower()
         if provider not in _VALID_RUNTIME_PROVIDERS:
             raise ValueError(
-                f"voice_channel.runtime.provider deve essere in "
-                f"{sorted(_VALID_RUNTIME_PROVIDERS)}, ricevuto: {provider!r}"
+                f"voice_channel.runtime.provider must be in "
+                f"{sorted(_VALID_RUNTIME_PROVIDERS)}, got: {provider!r}"
             )
         return cls(
             provider=provider,
@@ -242,18 +292,18 @@ class RuntimeConfig:
 
 
 # ---------------------------------------------------------------------------
-# VoiceConfig — dataclass radice
+# VoiceConfig — root dataclass
 # ---------------------------------------------------------------------------
 
 @dataclass
 class VoiceConfig:
     """
-    Configurazione completa del canale vocale (EP-041).
+    Complete voice channel configuration (EP-041).
 
-    Tutti i campi hanno default espliciti: una sezione voice_channel: assente
-    in factory.config.yaml produce VoiceConfig() con enabled=False (no-op, AC2).
+    All fields have explicit defaults: a missing voice_channel: section
+    in factory.config.yaml produces VoiceConfig() with enabled=False (no-op, AC2).
 
-    Accesso: cfg.stt.model, cfg.tts.voice, cfg.vad.threshold, ...
+    Access: cfg.stt.model, cfg.tts.voice, cfg.vad.threshold, ...
     """
     enabled: bool = False
     phase: int = 1
@@ -266,56 +316,57 @@ class VoiceConfig:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     wake_word: WakeWordConfig = field(default_factory=WakeWordConfig)
     capture: CaptureConfig = field(default_factory=CaptureConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
     log_level: str = "INFO"
-    # Percorso opzionale del PID file (US-159 AC5).
+    # Optional PID file path (US-159 AC5).
     # None → DEFAULT_PID_PATH in voice/app.py (~/.local/share/soli-voice/voice.pid).
     pid_file_path: Optional[str] = None
 
     @classmethod
     def from_factory_config(cls, raw: dict) -> "VoiceConfig":
         """
-        Costruisce VoiceConfig dalla sezione voice_channel: del dizionario raw YAML.
+        Build VoiceConfig from the voice_channel: section of the raw YAML dict.
 
-        Validazioni:
-          - enabled: deve essere bool; TypeError altrimenti.
-          - phase: int in {1, 2, 3, 4}; ValueError se fuori range.
-          - log_level: str in {'DEBUG', 'INFO', 'WARNING'} (case-insensitive); ValueError altrimenti.
+        Validations:
+          - enabled: must be bool; TypeError otherwise.
+          - phase: int in {1, 2, 3, 4}; ValueError if out of range.
+          - log_level: str in {'DEBUG', 'INFO', 'WARNING'} (case-insensitive); ValueError otherwise.
 
-        Tutti i campi sub-sezione usano from_dict con default espliciti:
-        una sezione mancante o parziale non causa KeyError.
+        All sub-section fields use from_dict with explicit defaults:
+        a missing or partial section does not cause KeyError.
 
-        Quando enabled=False la factory funziona identicamente a v2.27 (AC2).
+        When enabled=False the factory works identically to v2.27 (AC2).
         """
         vc = raw.get("voice_channel", {})
 
-        # --- Validazione enabled ---
+        # --- enabled validation ---
         enabled = vc.get("enabled", False)
         if not isinstance(enabled, bool):
             raise TypeError(
-                f"voice_channel.enabled deve essere bool, ricevuto: {type(enabled).__name__!r}"
+                f"voice_channel.enabled must be a bool, got: {type(enabled).__name__!r}"
             )
 
-        # --- Validazione phase ---
+        # --- phase validation ---
         phase_raw = vc.get("phase", 1)
         try:
             phase = int(phase_raw)
         except (TypeError, ValueError):
             raise ValueError(
-                f"voice_channel.phase deve essere intero in {sorted(_VALID_PHASES)}, "
-                f"ricevuto: {phase_raw!r}"
+                f"voice_channel.phase must be an integer in {sorted(_VALID_PHASES)}, "
+                f"got: {phase_raw!r}"
             )
         if phase not in _VALID_PHASES:
             raise ValueError(
-                f"voice_channel.phase deve essere in {sorted(_VALID_PHASES)}, "
-                f"ricevuto: {phase}"
+                f"voice_channel.phase must be in {sorted(_VALID_PHASES)}, "
+                f"got: {phase}"
             )
 
-        # --- Validazione log_level (case-insensitive) ---
+        # --- log_level validation (case-insensitive) ---
         log_level = str(vc.get("log_level", "INFO")).upper()
         if log_level not in _VALID_LOG_LEVELS:
             raise ValueError(
-                f"voice_channel.log_level deve essere in {sorted(_VALID_LOG_LEVELS)}, "
-                f"ricevuto: {log_level!r}"
+                f"voice_channel.log_level must be in {sorted(_VALID_LOG_LEVELS)}, "
+                f"got: {log_level!r}"
             )
 
         return cls(
@@ -330,6 +381,7 @@ class VoiceConfig:
             runtime=RuntimeConfig.from_dict(vc.get("runtime") or {}),
             wake_word=WakeWordConfig.from_dict(vc.get("wake_word") or {}),
             capture=CaptureConfig.from_dict(vc.get("capture") or {}),
+            review=ReviewConfig.from_dict(vc.get("review") or {}),
             log_level=log_level,
             pid_file_path=vc.get("pid_file_path", None),
         )
@@ -340,7 +392,7 @@ class VoiceConfig:
 # ---------------------------------------------------------------------------
 
 def _find_factory_config(start: Optional[Path] = None) -> Optional[Path]:
-    """Risale il filesystem dalla directory start cercando factory.config.yaml."""
+    """Walk up the filesystem from start directory looking for factory.config.yaml."""
     current = (start or Path.cwd()).resolve()
     for parent in [current, *current.parents]:
         candidate = parent / "factory.config.yaml"
@@ -351,27 +403,27 @@ def _find_factory_config(start: Optional[Path] = None) -> Optional[Path]:
 
 def load_config(path: Optional[str] = None) -> VoiceConfig:
     """
-    Legge la sezione voice_channel: da factory.config.yaml e restituisce VoiceConfig.
+    Read the voice_channel: section from factory.config.yaml and return VoiceConfig.
 
     Args:
-        path: percorso esplicito a factory.config.yaml. Se None, risale il filesystem
-              dalla cwd cercando il file (comportamento di default).
+        path: explicit path to factory.config.yaml. If None, walk up the filesystem
+              from cwd looking for the file (default behavior).
 
     Returns:
-        VoiceConfig con i valori da factory.config.yaml, oppure VoiceConfig() con
-        tutti i default se il file non esiste o la sezione voice_channel: e' assente.
+        VoiceConfig with values from factory.config.yaml, or VoiceConfig() with
+        all defaults if the file does not exist or voice_channel: section is absent.
 
     Note:
-        Quando enabled=False nessun import di dipendenze audio/STT/TTS avviene.
-        Le dipendenze sounddevice, faster_whisper, piper sono importate lazily
-        solo nei sottomoduli che le utilizzano (AC2).
+        When enabled=False no audio/STT/TTS dependency imports occur.
+        Dependencies sounddevice, faster_whisper, piper are imported lazily
+        only in submodules that use them (AC2).
     """
-    # Import PyYAML lazily — presente nel progetto base, NON e' una dipendenza vocale.
+    # Import PyYAML lazily — present in base project, NOT a voice dependency.
     try:
         import yaml
     except ImportError:
-        # Graceful degradation: senza PyYAML restituisce config di default (enabled=False).
-        # Il canale vocale non potra' essere attivato ma la factory rimane operativa.
+        # Graceful degradation: without PyYAML returns default config (enabled=False).
+        # Voice channel cannot be enabled but factory remains operational.
         return VoiceConfig()
 
     if path is not None:
@@ -380,9 +432,64 @@ def load_config(path: Optional[str] = None) -> VoiceConfig:
         config_path = _find_factory_config()
 
     if config_path is None or not config_path.exists():
-        return VoiceConfig()
+        return apply_local_overrides(VoiceConfig(), None)
 
     with config_path.open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
 
-    return VoiceConfig.from_factory_config(raw)
+    return apply_local_overrides(VoiceConfig.from_factory_config(raw), config_path.parent)
+
+
+def read_local_env(root: Optional[Path]) -> dict[str, str]:
+    """Parse <root>/.env.voice-local as KEY=VALUE lines; {} if absent or unreadable.
+
+    No shell interpretation: blank lines and '#' comments are skipped, a leading
+    'export ' and one pair of outer quotes are removed.
+    """
+    if root is None:
+        return {}
+    try:
+        text = (Path(root) / LOCAL_ENV_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key.strip():
+            values[key.strip()] = value
+    return values
+
+
+def apply_local_overrides(
+    cfg: VoiceConfig,
+    root: Optional[Path],
+    environ: Optional[Mapping[str, str]] = None,
+) -> VoiceConfig:
+    """Apply per-machine TTS settings to cfg.tts, in place, and return cfg.
+
+    Precedence for the voice (PIPER_VOICE) and the model folder (PIPER_MODEL_DIR):
+    process environment > <root>/.env.voice-local > factory.config.yaml > code default.
+    Empty values count as unset. The file never overrides a variable already in the
+    environment. Without the file and without the variables nothing changes.
+    """
+    env = os.environ if environ is None else environ
+    local = read_local_env(root)
+
+    def pick(name: str) -> Optional[str]:
+        return (env.get(name) or "").strip() or (local.get(name) or "").strip() or None
+
+    voice = pick(ENV_VOICE)
+    if voice:
+        cfg.tts.voice = voice
+    model_dir = pick(ENV_MODEL_DIR)
+    if model_dir:
+        cfg.tts.model_dir = model_dir
+    return cfg

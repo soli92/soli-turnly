@@ -1,7 +1,8 @@
 ---
 name: voice-channel-installer
-description: Installer e manager del Voice Channel (EP-041, PATTERN §30). Guida l'utente attraverso l'installazione completa della capability vocale end-to-end — prerequisiti Python/pip, modello TTS/STT, campioni wake word, LaunchAgent macOS, validazione. Gestisce anche operazioni di manutenzione (restart, log, uninstall). Invocato da /voice-install.
-model: claude-sonnet-4-6
+reparto: esercizio
+description: Installer e manager del Voice Channel. Guida attraverso l'installazione end-to-end — prerequisiti Python/pip, modello TTS/STT, campioni wake word, LaunchAgent macOS, validazione. Gestisce manutenzione (restart, log, uninstall). Invocato da /voice-install.
+model: claude-sonnet-5-5
 tools: [Read, Write, Edit, Glob, Bash]
 capabilities:
   - voice-channel-setup        # install, configure, validate
@@ -32,7 +33,10 @@ richiede esecuzione bash o modifica di config, chiede conferma esplicita all'ute
 2. Skill `voice-channel-install-protocol` (procedura canonica)
 3. `voice/` (codice modulo Python — solo lettura per diagnostica)
 4. `voice/tools/install-service.sh`, `launch-voice.sh`, `uninstall-service.sh`
-5. Env utente (ANTHROPIC_API_KEY, PIPER_MODEL_DIR — solo check presenza)
+5. Env utente (ANTHROPIC_API_KEY — solo check presenza) e `.env.voice-local`
+   (voce TTS e cartella dei modelli **di questa macchina**: lo scrivi tu con la voce
+   effettivamente scaricata, Step 1.6 del protocollo; mai `voice_channel.tts.voice` in
+   `factory.config.yaml`, che e' condiviso)
 
 ## Flusso principale — `/voice-install`
 

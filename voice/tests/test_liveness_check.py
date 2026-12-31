@@ -1,15 +1,15 @@
 """
 voice/tests/test_liveness_check.py — Test liveness check US-167 (TSK-373).
 
-Scenari (5 AC):
-  TC1: is_consumer_alive() → False se CONSUMER_ALIVE non esiste (AC1).
-  TC2: is_consumer_alive() → True se CONSUMER_ALIVE ha mtime recente (AC2).
-  TC3: Payload scritto su INBOX contiene schema_version='1' (AC3).
-  TC4: Con liveness_check=False, is_consumer_alive() → True anche senza file (AC4).
-  TC5: Adapter non-FilePipeAdapter eredita default True da FactoryRuntime (AC5).
+Scenarios (5 AC):
+  TC1: is_consumer_alive() → False if CONSUMER_ALIVE does not exist (AC1).
+  TC2: is_consumer_alive() → True if CONSUMER_ALIVE has a recent mtime (AC2).
+  TC3: The payload written to INBOX contains schema_version='1' (AC3).
+  TC4: With liveness_check=False, is_consumer_alive() → True even without a file (AC4).
+  TC5: Non-FilePipeAdapter adapters inherit the default True from FactoryRuntime (AC5).
 
-Framework: pytest + tmp_path. Nessun hardware audio, nessun LLM.
-Isolamento: i path di protocollo vengono reindirizzati a tmp_path via monkeypatch.
+Framework: pytest + tmp_path. No audio hardware, no LLM.
+Isolation: the protocol paths are redirected to tmp_path via monkeypatch.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from voice.runtime.file_pipe_adapter import FilePipeAdapter
 
 
 # ---------------------------------------------------------------------------
-# Helper: costruisce un VoiceConfig minimale con i campi liveness e pipe
+# Helper: build minimal VoiceConfig with liveness and pipe fields
 # ---------------------------------------------------------------------------
 
 def _make_config(
@@ -35,7 +35,7 @@ def _make_config(
     pipe_timeout: int = 1,
     pipe_poll_ms: int = 100,
 ) -> VoiceConfig:
-    """VoiceConfig con timeout breve; adatto a test senza runtime LLM."""
+    """VoiceConfig with a short timeout; suited to tests without an LLM runtime."""
     cfg = VoiceConfig()
     cfg.runtime.liveness_check = liveness_check
     cfg.runtime.consumer_alive_ttl_s = consumer_alive_ttl_s
@@ -45,28 +45,28 @@ def _make_config(
 
 
 # ---------------------------------------------------------------------------
-# Helper: redirige i path globali del modulo a tmp_path
+# Helper: redirect module global paths to tmp_path
 # ---------------------------------------------------------------------------
 
 def _redirect_pipe_paths(monkeypatch, tmp_path):
-    """Redirige _PIPE_DIR, INBOX, _OUTBOX, _READY, CONSUMER_ALIVE a tmp_path."""
+    """Redirect _PIPE_DIR, INBOX, _OUTBOX, _READY, CONSUMER_ALIVE to tmp_path."""
     monkeypatch.setattr(fp_mod, "_PIPE_DIR", tmp_path)
     monkeypatch.setattr(fp_mod, "_OUTBOX",  tmp_path / "voice-out.json")
     monkeypatch.setattr(fp_mod, "_READY",   tmp_path / "voice-ready")
-    # INBOX è importato da side_channel; si patcha sia nel modulo che nell'origine
+    # INBOX imported from side_channel; patch both module and origin
     monkeypatch.setattr(fp_mod, "INBOX",    tmp_path / "voice-in.json")
     monkeypatch.setattr(sc_mod, "INBOX",    tmp_path / "voice-in.json")
 
 
 # ---------------------------------------------------------------------------
-# TC1 — Consumer assente → is_consumer_alive() == False (AC1)
+# TC1 — Consumer absent → is_consumer_alive() == False (AC1)
 # ---------------------------------------------------------------------------
 
 def test_consumer_absent_returns_false(tmp_path, monkeypatch):
-    """AC1: is_consumer_alive() → False se CONSUMER_ALIVE non esiste.
+    """AC1: is_consumer_alive() -> False if CONSUMER_ALIVE does not exist.
 
-    Il file heartbeat viene puntato a un percorso inesistente: l'adapter
-    deve rilevare l'assenza e restituire False senza eccezioni.
+    The heartbeat file is pointed to a nonexistent path: the adapter
+    must detect the absence and return False without raising.
     """
     nonexistent = tmp_path / "nonexistent.alive"
 
@@ -80,23 +80,23 @@ def test_consumer_absent_returns_false(tmp_path, monkeypatch):
     result = adapter.is_consumer_alive()
 
     assert result is False, (
-        f"is_consumer_alive() deve restituire False con CONSUMER_ALIVE assente, "
-        f"ha restituito: {result!r}"
+        f"is_consumer_alive() must return False with CONSUMER_ALIVE absent, "
+        f"returned: {result!r}"
     )
 
 
 # ---------------------------------------------------------------------------
-# TC2 — Consumer con alive-file fresco → is_consumer_alive() == True (AC2)
+# TC2 — Consumer with fresh alive-file → is_consumer_alive() == True (AC2)
 # ---------------------------------------------------------------------------
 
 def test_consumer_alive_fresh_file(tmp_path, monkeypatch):
-    """AC2: is_consumer_alive() → True se CONSUMER_ALIVE ha mtime recente.
+    """AC2: is_consumer_alive() → True if CONSUMER_ALIVE has a recent mtime.
 
-    Il file heartbeat viene creato con mtime corrente; con TTL=10s il file
-    è fresco e l'adapter deve restituire True.
+    The heartbeat file is created with the current mtime; with TTL=10s the file
+    is fresh and the adapter must return True.
     """
     alive_file = tmp_path / "voice-consumer.alive"
-    alive_file.touch()  # mtime = adesso
+    alive_file.touch()  # mtime = now
 
     monkeypatch.setattr(sc_mod, "CONSUMER_ALIVE", alive_file)
     monkeypatch.setattr(fp_mod, "CONSUMER_ALIVE", alive_file)
@@ -108,22 +108,56 @@ def test_consumer_alive_fresh_file(tmp_path, monkeypatch):
     result = adapter.is_consumer_alive()
 
     assert result is True, (
-        f"is_consumer_alive() deve restituire True con CONSUMER_ALIVE fresco, "
-        f"ha restituito: {result!r}"
+        f"is_consumer_alive() must return True with a fresh CONSUMER_ALIVE, "
+        f"returned: {result!r}"
     )
 
 
 # ---------------------------------------------------------------------------
-# TC3 — Payload inbox contiene schema_version='1' (AC3)
+# TC2b — Consumer with stale alive-file → is_consumer_alive() == False (AC2)
+# ---------------------------------------------------------------------------
+
+def test_consumer_alive_stale_file(tmp_path, monkeypatch):
+    """AC2, the missing case: heartbeat older than the TTL -> False.
+
+    Without this test the age was computed as time.monotonic() - st_mtime: two
+    different clocks (monotonic starts from an arbitrary origin, mtime is system
+    time), hugely negative age, always <= TTL. A consumer dead for hours
+    looked alive as long as the file existed. TC2 with the fresh file did not see it.
+    """
+    import os
+    import time
+
+    alive_file = tmp_path / "voice-consumer.alive"
+    alive_file.touch()
+    un_ora_fa = time.time() - 3600
+    os.utime(alive_file, (un_ora_fa, un_ora_fa))
+
+    monkeypatch.setattr(sc_mod, "CONSUMER_ALIVE", alive_file)
+    monkeypatch.setattr(fp_mod, "CONSUMER_ALIVE", alive_file)
+    _redirect_pipe_paths(monkeypatch, tmp_path)
+
+    adapter = FilePipeAdapter(_make_config(liveness_check=True, consumer_alive_ttl_s=10))
+
+    result = adapter.is_consumer_alive()
+
+    assert result is False, (
+        f"is_consumer_alive() must return False with a CONSUMER_ALIVE 1 h old "
+        f"and TTL 10 s, returned: {result!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# TC3 — The inbox payload contains schema_version='1' (AC3)
 # ---------------------------------------------------------------------------
 
 def test_submit_payload_has_schema_version(tmp_path, monkeypatch):
-    """AC3: il payload scritto su INBOX da submit() contiene schema_version='1'.
+    """AC3: the payload written to INBOX by submit() contains schema_version='1'.
 
-    Strategia: eseguiamo submit() e consmiamo solo il primo evento (Acknowledgment),
-    che viene emesso dopo che INBOX è già stato scritto atomicamente.
-    Chiudiamo il generator prima del polling/watchdog per non attendere il timeout.
-    Verifichiamo il contenuto di INBOX.
+    Strategy: we run submit() and consume only the first event (Acknowledgment),
+    which is emitted after INBOX has already been written atomically.
+    We close the generator before polling/watchdog so as not to wait for the timeout.
+    We verify the content of INBOX.
     """
     inbox_path = tmp_path / "voice-in.json"
 
@@ -136,42 +170,42 @@ def test_submit_payload_has_schema_version(tmp_path, monkeypatch):
 
     async def _consume_first_event():
         gen = adapter.submit("test utterance", "sess-001")
-        # INBOX viene scritto prima del primo yield (Acknowledgment).
-        # Usiamo il context manager del generator per garantire aclose().
+        # INBOX written before first yield (Acknowledgment).
+        # Use generator context manager to ensure aclose().
         async for _event in gen:
-            # Primo evento: Acknowledgment — INBOX già scritto a questo punto.
-            break  # aclose() viene chiamato automaticamente dall'async for
+            # First event: Acknowledgment — INBOX already written at this point.
+            break  # aclose() called automatically by async for
 
     try:
         asyncio.run(asyncio.wait_for(_consume_first_event(), timeout=3.0))
     except asyncio.TimeoutError:
-        pass  # Safety: il wait_for non dovrebbe scattare (INBOX scritto prima del yield)
+        pass  # Safety: wait_for should not trigger (INBOX written before yield)
     except Exception:
-        pass  # Ignora errori del generator post-Acknowledgment
+        pass  # Ignore generator errors after the Acknowledgment
 
     assert inbox_path.exists(), (
-        "voice-in.json non trovato: atomic_write_json non ha scritto INBOX prima del "
-        "primo yield. Verificare che submit() chiami atomic_write_json(INBOX, ...) "
+        "voice-in.json not found: atomic_write_json did not write INBOX before the "
+        "first yield. Check that submit() calls atomic_write_json(INBOX, ...) "
         "prima di 'yield Acknowledgment(...)'."
     )
     data = json.loads(inbox_path.read_text(encoding="utf-8"))
     assert data.get("schema_version") == "1", (
-        f"schema_version atteso '1', trovato: {data.get('schema_version')!r}\n"
-        f"Payload INBOX completo: {data}\n"
-        f"Verificare che SCHEMA_VERSION (voice.core.side_channel) sia '1' e che "
-        f"submit() lo includa nel payload."
+        f"schema_version expected '1', found: {data.get('schema_version')!r}\n"
+        f"Full INBOX payload: {data}\n"
+        f"Check that SCHEMA_VERSION (voice.core.side_channel) is '1' and that "
+        f"submit() includes it in the payload."
     )
 
 
 # ---------------------------------------------------------------------------
-# TC4 — liveness_check=False → is_consumer_alive() == True sempre (AC4)
+# TC4 — liveness_check=False → is_consumer_alive() == True always (AC4)
 # ---------------------------------------------------------------------------
 
 def test_liveness_check_false_always_returns_true(tmp_path, monkeypatch):
-    """AC4: con liveness_check=False, is_consumer_alive() → True anche senza file.
+    """AC4: with liveness_check=False, is_consumer_alive() -> True even without a file.
 
-    Backward-compat EP-044: disabilitando il check il comportamento è identico
-    agli adapter EP-044 che non hanno il pre-flight gate.
+    EP-044 backward compat: with the check disabled the behaviour is identical
+    to the EP-044 adapters, which have no pre-flight gate.
     """
     nonexistent = tmp_path / "nonexistent.alive"
 
@@ -185,30 +219,30 @@ def test_liveness_check_false_always_returns_true(tmp_path, monkeypatch):
     result = adapter.is_consumer_alive()
 
     assert result is True, (
-        f"Con liveness_check=False, is_consumer_alive() deve restituire True "
-        f"indipendentemente dalla presenza di CONSUMER_ALIVE, ha restituito: {result!r}"
+        f"With liveness_check=False, is_consumer_alive() must return True "
+        f"regardless of the presence of CONSUMER_ALIVE, returned: {result!r}"
     )
 
 
 # ---------------------------------------------------------------------------
-# TC5 — Adapter mock → is_consumer_alive() == True (default ABC) (AC5)
+# TC5 — Mock adapter → is_consumer_alive() == True (default ABC) (AC5)
 # ---------------------------------------------------------------------------
 
 def test_non_file_pipe_adapter_always_alive():
-    """AC5: adapter non-FilePipeAdapter ereditano il default True da FactoryRuntime.
+    """AC5: non-FilePipeAdapter adapters inherit the default True from FactoryRuntime.
 
-    Verifica non-regressione D2: tutti gli adapter esistenti (mock, ollama,
-    claude-code, cursor, anthropic, custom-loop) che non sovrascrivono
-    is_consumer_alive() devono restituire True.
+    D2 non-regression check: all the existing adapters (mock, ollama,
+    claude-code, cursor, anthropic, custom-loop) that do not override
+    is_consumer_alive() must return True.
     """
 
     class _MockRuntime(FactoryRuntime):
-        """Implementazione minima per testare il default ABC."""
+        """Minimal implementation to test the ABC default."""
 
         async def submit(self, text: str, session_id: str):  # type: ignore[override]
-            # Async generator vuoto — soddisfa il contratto AbstractMethod.
+            # Empty async generator — satisfies AbstractMethod contract.
             return
-            yield  # noqa: unreachable — necessario per fare di questo un async generator
+            yield  # noqa: unreachable — required to make this an async generator
 
         async def cancel(self, session_id: str) -> None:
             pass
@@ -220,6 +254,6 @@ def test_non_file_pipe_adapter_always_alive():
     result = runtime.is_consumer_alive()
 
     assert result is True, (
-        f"FactoryRuntime.is_consumer_alive() deve restituire True per default "
-        f"(nessun override), ha restituito: {result!r}"
+        f"FactoryRuntime.is_consumer_alive() must return True by default "
+        f"(no override), returned: {result!r}"
     )

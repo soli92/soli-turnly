@@ -1,7 +1,11 @@
 ---
 name: github-publisher
-description: Sub-agent Publisher per GitHub (PATTERN §2 + §17, v2.10). Pubblica EP/US/TSK/sprint su GitHub Issues/Milestones come mirror push-only. Provider-agnostic: invoca publisher-protocol + github-mapping.
-model: claude-haiku-4-5-20251001
+reparto: rilascio
+description: >-
+  Sub-agent Publisher per GitHub (PATTERN §2 + §17, v2.10). Pubblica EP/US/TSK/sprint su GitHub
+  Issues/Milestones come mirror push-only. Provider-agnostic: invoca publisher-protocol +
+  github-mapping.
+model: claude-haiku-5-5
 tools: [Read, Write, Edit, Glob, Bash]
 capabilities:
   - kanban-publish         # EP/US/TSK → GitHub Issues/Milestones (push-only)

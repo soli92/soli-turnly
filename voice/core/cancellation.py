@@ -1,30 +1,30 @@
 """
-voice/core/cancellation.py — Cancellazione e barge-in (Fase 3, TSK-300).
+voice/core/cancellation.py — Cancellation and barge-in (Phase 3, TSK-300).
 
-Implementa il rilevatore a due stadi RMS+VAD per il barge-in durante il
-playback TTS e la sequenza asincrona di cancel propagato.
+Implements the two-stage RMS+VAD detector for barge-in during TTS playback
+and the async propagated cancel sequence.
 
-Architettura:
-  BargeinDetector.process_frame()  — detector frame-by-frame (RMS pre-gate + VAD)
-  BargeinDetector.monitor()        — loop asincrono che legge dalla queue audio
-  cancel_turn()                    — sequenza di cancel: playback + TTS queue + runtime
+Architecture:
+  BargeinDetector.process_frame()  — frame-by-frame detector (RMS pre-gate + VAD)
+  BargeinDetector.monitor()        — async loop reading from audio queue
+  cancel_turn()                    — cancel sequence: playback + TTS queue + runtime
 
-Import lazy (DoD TSK-300):
-  Il modulo non importa torch, webrtcvad o sounddevice a livello di modulo.
-  VADBase proviene da voice.vad.base che ha solo stdlib; l'istanza concreta
-  (SileroVAD o WebRTCVAD) viene iniettata via costruttore.
-  numpy e' l'unica dipendenza pesante presente a livello di modulo; e' accettata
-  perche' e' gia' usata ovunque nel layer voice/ e non richiede device specifici.
+Lazy import (DoD TSK-300):
+  The module does not import torch, webrtcvad or sounddevice at module level.
+  VADBase comes from voice.vad.base which has only stdlib; the concrete instance
+  (SileroVAD or WebRTCVAD) is injected via constructor.
+  numpy is the only heavy dependency at module level; it is accepted
+  because it is already used throughout the voice/ layer and does not require device specifics.
 
-Gate backward-compat (AC6/US-144):
-  Quando voice_channel.barge_in.enabled: false il BargeinDetector non viene
-  istanziato dalla state machine (TSK-301); questo modulo resta importabile
-  senza effetti collaterali.
+Backward-compat gate (AC6/US-144):
+  When voice_channel.barge_in.enabled: false BargeinDetector is not
+  instantiated by the state machine (TSK-301); this module remains importable
+  without side effects.
 
-Esportazioni principali:
-    CancelToken      — flag di cancellazione sincrono (DoD US-143 AC2)
-    BargeinDetector  — detector RMS+VAD a due stadi (DoD TSK-300)
-    cancel_turn      — sequenza asincrona di cancel (playback + TTS + runtime)
+Main exports:
+    CancelToken      — synchronous cancellation flag (DoD US-143 AC2)
+    BargeinDetector  — two-stage RMS+VAD detector (DoD TSK-300)
+    cancel_turn      — async cancel sequence (playback + TTS + runtime)
 """
 from __future__ import annotations
 
@@ -50,16 +50,16 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 class CancelToken:
-    """Token di cancellazione sincrono per un turno vocale.
+    """Synchronous cancellation token for a voice turn.
 
-    In Fase 1 non viene mai impostato (nessun barge-in). Viene passato alla
-    state machine che lo controlla prima di ogni chunk TTS in PARLATO.
+    In Phase 1 it is never set (no barge-in). Passed to the state machine
+    which checks it before each TTS chunk in PARLATO.
 
-    Uso:
+    Usage:
         token = CancelToken()
-        # da un altro thread/task (Fase 3):
+        # from another thread/task (Phase 3):
         token.cancel()
-        # nella state machine:
+        # in the state machine:
         if token.is_cancelled:
             break
     """
@@ -68,15 +68,15 @@ class CancelToken:
         self.is_cancelled: bool = False
 
     def cancel(self) -> None:
-        """Imposta il flag di cancellazione.
+        """Set the cancellation flag.
 
-        Idempotente: chiamarlo piu' volte non causa effetti collaterali.
-        Thread-safe in lettura; scrittura atomica su CPython (GIL).
+        Idempotent: calling multiple times has no side effects.
+        Thread-safe for reads; atomic write on CPython (GIL).
         """
         self.is_cancelled = True
 
     def reset(self) -> None:
-        """Azzera il flag (nuovo turno)."""
+        """Clear the flag (new turn)."""
         self.is_cancelled = False
 
     def __repr__(self) -> str:  # pragma: no cover
@@ -84,42 +84,42 @@ class CancelToken:
 
 
 # ---------------------------------------------------------------------------
-# BargeinDetector (TSK-300 — Fase 3)
+# BargeinDetector (TSK-300 — Phase 3)
 # ---------------------------------------------------------------------------
 
 class BargeinDetector:
     """
-    Rileva attivita' vocale durante il playback TTS e cancella il task corrente.
+    Detects voice activity during TTS playback and cancels the current task.
 
-    Fase 3: rilevamento a due stadi
-    1. Pre-gate RMS (rapido, no model) — calcola rms = sqrt(mean(frame**2));
-       i frame sotto soglia sono scartati senza invocare il VAD.
-    2. Conferma VAD (con debounce) — solo i frame sopra il pre-gate RMS passano
-       al VAD; il barge-in scatta quando il VAD conferma voce per N frame
-       consecutivi (evita trigger su singoli picchi).
+    Phase 3: two-stage detection
+    1. RMS pre-gate (fast, no model) — computes rms = sqrt(mean(frame**2));
+       frames below threshold are discarded without invoking VAD.
+    2. VAD confirmation (with debounce) — only frames above RMS pre-gate pass to
+       VAD; barge-in triggers when VAD confirms voice for N consecutive frames
+       (avoids triggers on single spikes).
 
-    Il VAD viene ricevuto via costruttore (injection): il detector non importa
-    torch o webrtcvad a livello di modulo (DoD TSK-300, backward-compat).
+    VAD is received via constructor (injection): the detector does not import
+    torch or webrtcvad at module level (DoD TSK-300, backward-compat).
 
-    In stato PARLATO il VAD dovrebbe essere gia' configurato con soglia piu'
-    alta rispetto a CATTURA (config.barge_in.vad_threshold = 0.7, AC5/AC6):
-    la responsabilita' e' del chiamante che istanzia il VAD con la soglia giusta.
-    Il parametro vad_threshold nel costruttore documenta il valore atteso ma
-    non sovrascrive la configurazione interna del VAD iniettato.
+    In PARLATO state VAD should already be configured with a higher threshold
+    than CATTURA (config.barge_in.vad_threshold = 0.7, AC5/AC6):
+    responsibility lies with the caller that instantiates VAD with the correct threshold.
+    The vad_threshold parameter in the constructor documents the expected value but
+    does not override the injected VAD internal configuration.
 
     Args:
-        vad:             Istanza VADBase gia' configurata con la soglia corretta
-                         per lo stato PARLATO (tipicamente threshold=0.7).
-        capture:         AudioCapture in ascolto durante PARLATO; monitor() legge
-                         dalla sua queue thread-safe.
-        rms_threshold:   Pre-gate energia RMS (float32 normalizzato [-1,1]).
-                         Frame con RMS < soglia sono scartati senza invocare VAD.
+        vad:             VADBase instance already configured with the correct threshold
+                         for PARLATO state (typically threshold=0.7).
+        capture:         AudioCapture listening during PARLATO; monitor() reads
+                         from its thread-safe queue.
+        rms_threshold:   RMS energy pre-gate (normalized float32 [-1,1]).
+                         Frames with RMS < threshold are discarded without invoking VAD.
                          Default 0.01 (~ -40 dBFS).
-        vad_threshold:   Soglia VAD attesa (documentazione; VAD gia' configurato).
-                         Default 0.7 per stato PARLATO (vs 0.5 in CATTURA, AC5).
-        debounce_frames: Numero di frame VAD consecutivi richiesti per confermare
-                         il barge-in. Default 3 (~ 90 ms a 30 ms/frame).
-        sample_rate:     Frequenza di campionamento attesa in Hz. Default 16000.
+        vad_threshold:   Expected VAD threshold (documentation; VAD already configured).
+                         Default 0.7 for PARLATO state (vs 0.5 in CATTURA, AC5).
+        debounce_frames: Number of consecutive VAD frames required to confirm
+                         barge-in. Default 3 (~ 90 ms at 30 ms/frame).
+        sample_rate:     Expected sample rate in Hz. Default 16000.
     """
 
     def __init__(
@@ -134,61 +134,61 @@ class BargeinDetector:
         self._vad = vad
         self._capture = capture
         self._rms_threshold = rms_threshold
-        self._vad_threshold = vad_threshold  # documentazione; VAD gia' pre-configurato
+        self._vad_threshold = vad_threshold  # documentation; VAD already pre-configured
         self._debounce_frames = debounce_frames
         self._sample_rate = sample_rate
-        # Contatore interno frame VAD consecutivi sopra soglia
+        # Internal consecutive VAD frame counter above threshold
         self._consecutive_vad_frames: int = 0
 
     # ------------------------------------------------------------------
-    # process_frame — rilevamento a due stadi su singolo frame
+    # process_frame — two-stage detection on single frame
     # ------------------------------------------------------------------
 
     def process_frame(self, frame: np.ndarray) -> bool:
-        """Rilevamento a due stadi su un singolo frame audio.
+        """Two-stage detection on a single audio frame.
 
-        Stadio 1 — Pre-gate RMS:
-            Calcola rms = sqrt(mean(frame**2)). Se rms < rms_threshold il frame
-            viene scartato (reset del contatore VAD consecutivi) senza invocare
-            il modello VAD: operazione puramente numpy, nessun overhead ML.
+        Stage 1 — RMS pre-gate:
+            Computes rms = sqrt(mean(frame**2)). If rms < rms_threshold the frame
+            is discarded (resets consecutive VAD counter) without invoking
+            the VAD model: pure numpy operation, no ML overhead.
 
-        Stadio 2 — Conferma VAD:
-            Il frame che supera il pre-gate RMS viene convertito da float32 a
-            PCM int16 bytes e passato a VADBase.is_speech(). Se il VAD conferma
-            parlato, il contatore dei frame consecutivi viene incrementato; al
-            raggiungimento di debounce_frames il metodo ritorna True.
-            Se il VAD nega il parlato, il contatore viene azzerato.
+        Stage 2 — VAD confirmation:
+            Frame that passes RMS pre-gate is converted from float32 to
+            PCM int16 bytes and passed to VADBase.is_speech(). If VAD confirms
+            speech, consecutive frame counter is incremented; when debounce_frames
+            is reached the method returns True.
+            If VAD denies speech, counter is reset.
 
         Args:
-            frame: numpy array float32 di shape (blocksize,) mono oppure
-                   (blocksize, channels); il primo canale viene usato per il calcolo.
+            frame: float32 numpy array of shape (blocksize,) mono or
+                   (blocksize, channels); first channel is used for computation.
 
         Returns:
-            True se il barge-in e' confermato (N frame VAD consecutivi sopra
-            soglia dopo il pre-gate RMS). False altrimenti.
+            True if barge-in is confirmed (N consecutive VAD frames above
+            threshold after RMS pre-gate). False otherwise.
         """
-        # Flatten to mono: prende il primo canale se multi-canale
+        # Flatten to mono: use first channel if multi-channel
         audio: np.ndarray = frame[:, 0] if frame.ndim > 1 else frame
 
-        # Stadio 1: Pre-gate RMS — economico, nessun ML
+        # Stage 1: RMS pre-gate — cheap, no ML
         rms = float(np.sqrt(np.mean(audio ** 2)))
         if rms < self._rms_threshold:
-            # Sotto soglia: nessun parlato atteso, reset debounce
+            # Below threshold: no speech expected, reset debounce
             self._consecutive_vad_frames = 0
             return False
 
-        # Stadio 2: Conferma VAD
-        # Converti float32 [-1.0, 1.0] → PCM int16 little-endian (formato VADBase)
+        # Stage 2: VAD confirmation
+        # Convert float32 [-1.0, 1.0] → PCM int16 little-endian (VADBase format)
         audio_int16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
         frame_bytes: bytes = audio_int16.tobytes()
 
         try:
             is_speech: bool = self._vad.is_speech(frame_bytes, self._sample_rate)
         except Exception as exc:  # noqa: BLE001
-            # Errore VAD (es. frame di lunghezza sbagliata per WebRTCVAD):
-            # non triggera barge-in, reset contatore per sicurezza.
+            # VAD error (e.g. wrong frame length for WebRTCVAD):
+            # do not trigger barge-in, reset counter for safety.
             logger.debug(
-                "BargeinDetector: errore VAD su frame (%s); frame scartato", exc
+                "BargeinDetector: VAD error on frame (%s); frame discarded", exc
             )
             self._consecutive_vad_frames = 0
             return False
@@ -201,20 +201,20 @@ class BargeinDetector:
         return self._consecutive_vad_frames >= self._debounce_frames
 
     # ------------------------------------------------------------------
-    # reset — azzera lo stato interno (nuovo turno)
+    # reset — clear internal state (new turn)
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
-        """Azzera il contatore dei frame VAD consecutivi.
+        """Clear consecutive VAD frame counter.
 
-        Chiamare prima di ogni nuovo turno (o all'inizio di ogni monitor())
-        per evitare che lo stato residuo del turno precedente faccia scattare
-        un falso barge-in all'inizio del successivo.
+        Call before each new turn (or at the start of each monitor())
+        to avoid residual state from the previous turn triggering a false
+        barge-in at the start of the next one.
         """
         self._consecutive_vad_frames = 0
 
     # ------------------------------------------------------------------
-    # monitor — loop asincrono di rilevamento durante playback
+    # monitor — async detection loop during playback
     # ------------------------------------------------------------------
 
     async def monitor(
@@ -222,43 +222,43 @@ class BargeinDetector:
         playback_task: asyncio.Task,
         playback: Optional["AudioPlayback"] = None,
     ) -> bool:
-        """Monitora la cattura audio mentre playback_task e' attivo.
+        """Monitor audio capture while playback_task is active.
 
-        Legge frame dalla queue di AudioCapture senza bloccare l'event loop
-        (polling non-bloccante con get_nowait() + asyncio.sleep(0.005)).
-        Per ogni frame chiama process_frame() che esegue il rilevamento a due
-        stadi (RMS pre-gate → VAD debounce).
+        Reads frames from AudioCapture queue without blocking the event loop
+        (non-blocking polling with get_nowait() + asyncio.sleep(0.005)).
+        For each frame calls process_frame() which runs two-stage detection
+        (RMS pre-gate → VAD debounce).
 
-        Alla conferma del barge-in:
-          1. Cancella playback_task (inietta CancelledError nell'asyncio task
-             che sta eseguendo asyncio.to_thread(playback.play, ...)).
-          2. Se playback e' fornito, chiama playback.abort() per drop immediato
-             del buffer sounddevice (senza aspettare il drain del thread).
-          3. Ritorna True.
+        On barge-in confirmation:
+          1. Cancel playback_task (injects CancelledError into the asyncio task
+             running asyncio.to_thread(playback.play, ...)).
+          2. If playback is provided, call playback.abort() for immediate
+             sounddevice buffer drop (without waiting for thread drain).
+          3. Return True.
 
-        Se playback_task termina naturalmente prima del barge-in, ritorna False.
+        If playback_task finishes naturally before barge-in, return False.
 
         Args:
-            playback_task: Task asyncio che gestisce la riproduzione TTS.
-                           Viene cancellato al rilevamento del barge-in.
-            playback:      AudioPlayback opzionale. Se fornito, .abort() viene
-                           chiamato immediatamente per stop audio istantaneo
-                           (raccomandato per latenza AC4 < 300 ms).
-                           Se None, il task viene solo cancellato: lo stop
-                           audio avviene tramite cancel_turn() nella state machine.
+            playback_task: Asyncio task managing TTS playback.
+                           Cancelled on barge-in detection.
+            playback:      Optional AudioPlayback. If provided, .abort() is
+                           called immediately for instant audio stop
+                           (recommended for AC4 latency < 300 ms).
+                           If None, only the task is cancelled: audio stop
+                           happens via cancel_turn() in the state machine.
 
         Returns:
-            True  — barge-in rilevato (playback_task cancellato).
-            False — playback terminato naturalmente senza barge-in.
+            True  — barge-in detected (playback_task cancelled).
+            False — playback finished naturally without barge-in.
 
         Raises:
-            asyncio.CancelledError: se il task chiamante viene a sua volta
-                                    cancellato (propagato correttamente).
+            asyncio.CancelledError: if the calling task is itself
+                                    cancelled (propagated correctly).
         """
         self.reset()
 
-        # Scarica frame residui nella queue (prodotti durante CATTURA/TRASCRIZIONE)
-        # per evitare falsi trigger da audio precedente all'inizio del playback.
+        # Drain residual frames in queue (produced during CATTURA/TRASCRIZIONE)
+        # to avoid false triggers from pre-playback audio at monitor start.
         _drained = 0
         while True:
             try:
@@ -268,58 +268,58 @@ class BargeinDetector:
                 break
         if _drained:
             logger.debug(
-                "BargeinDetector: scaricati %d frame residui prima del monitor",
+                "BargeinDetector: drained %d leftover frames before the monitor",
                 _drained,
             )
 
         try:
             while not playback_task.done():
-                # Poll non-bloccante: evita di bloccare l'event loop asyncio
+                # Non-blocking poll: avoid blocking the asyncio event loop
                 try:
                     frame: np.ndarray = self._capture.queue.get_nowait()
                 except _queue_module.Empty:
-                    # Nessun frame disponibile: cede il controllo per ~5 ms
-                    # (intervallo minore del frame audio ~30 ms per non perdere frame)
+                    # No frame available: yield control for ~5 ms
+                    # (interval smaller than ~30 ms audio frame to avoid dropping frames)
                     await asyncio.sleep(0.005)
                     continue
 
-                # Frame vuoto o invalido: salta senza invocare process_frame
+                # Empty or invalid frame: skip without calling process_frame
                 if frame is None or frame.size == 0:
                     continue
 
-                # Rilevamento a due stadi: RMS pre-gate + VAD debounce
+                # Two-stage detection: RMS pre-gate + VAD debounce
                 if self.process_frame(frame):
                     logger.info(
-                        "BargeinDetector: barge-in confermato"
-                        " (%d frame VAD consecutivi, RMS pre-gate attivo);"
-                        " cancello playback_task",
+                        "BargeinDetector: barge-in confirmed"
+                        " (%d consecutive VAD frames, RMS pre-gate active);"
+                        " cancelling playback_task",
                         self._consecutive_vad_frames,
                     )
                     # Stop TTS task
                     playback_task.cancel()
-                    # Stop immediato sounddevice (drop buffer, non drain)
+                    # Immediate sounddevice stop (drop buffer, not drain)
                     if playback is not None:
                         playback.abort()
                     return True
 
-            # Playback terminato naturalmente prima del barge-in
-            logger.debug("BargeinDetector: playback terminato senza barge-in")
+            # Playback finished naturally before barge-in
+            logger.debug("BargeinDetector: playback ended without barge-in")
             return False
 
         except asyncio.CancelledError:
-            # Il task chiamante (es. state machine) e' stato cancellato:
-            # propaga senza sopprimere per non bloccare la catena di shutdown.
-            logger.debug("BargeinDetector.monitor: CancelledError ricevuto, propagato")
+            # Calling task (e.g. state machine) was cancelled:
+            # propagate without suppressing to avoid blocking shutdown chain.
+            logger.debug("BargeinDetector.monitor: CancelledError received, propagated")
             raise
         finally:
-            # Cleanup sempre eseguito: azzera lo stato interno.
-            # Il chiamante (state machine TSK-301) e' responsabile dello stop
-            # di AudioCapture se necessario.
+            # Cleanup always runs: clear internal state.
+            # Caller (state machine TSK-301) is responsible for stopping
+            # AudioCapture if needed.
             self.reset()
 
 
 # ---------------------------------------------------------------------------
-# cancel_turn — sequenza asincrona di cancel propagato
+# cancel_turn — async propagated cancel sequence
 # ---------------------------------------------------------------------------
 
 async def cancel_turn(
@@ -329,62 +329,62 @@ async def cancel_turn(
     runtime: "FactoryRuntime",
     session_id: str,
 ) -> bool:
-    """Sequenza di cancel barge-in: stop TTS + flush coda + cancel runtime.
+    """Barge-in cancel sequence: stop TTS + flush queue + cancel runtime.
 
-    Esegue i tre passi della sequenza di cancel (US-144 Note Tecniche §Meccanismo
-    di cancel via asyncio.Task) rispettando la tolleranza di ~500 ms (AC2):
+    Executes the three cancel sequence steps (US-144 Technical Notes §Cancel mechanism
+    via asyncio.Task) respecting the ~500 ms tolerance (AC2):
 
-    1. Stop TTS immediato:
-       - playback_task.cancel() — inietta CancelledError nel task asyncio.
-       - playback.abort()       — drop immediato del buffer sounddevice
-                                  (abort != stop: non fa drain, e' istantaneo).
-         Nota: AudioPlayback.abort() e' sincrono; non usa await.
+    1. Immediate TTS stop:
+       - playback_task.cancel() — injects CancelledError into asyncio task.
+       - playback.abort()       — immediate sounddevice buffer drop
+                                  (abort != stop: no drain, instant).
+         Note: AudioPlayback.abort() is synchronous; does not use await.
 
-    2. Flush coda TTS:
-       Svuota tts_queue delle frasi non ancora pronunciate (e degli artefatti
-       scartati da US-145): le elimina senza accodarle altrove.
+    2. Flush TTS queue:
+       Drain tts_queue of sentences not yet spoken (and artifacts
+       discarded by US-145): remove them without enqueueing elsewhere.
 
-    3. Propagazione cancel al runtime LLM:
-       runtime.cancel(session_id) chiude in modo pulito lo stream LLM e gli
-       eventuali tool in corso; idempotente (puo' essere chiamato piu' volte).
+    3. Propagate cancel to LLM runtime:
+       runtime.cancel(session_id) cleanly closes the LLM stream and any
+       in-progress tools; idempotent (can be called multiple times).
 
-    L'intera sequenza deve completarsi entro ~500 ms per rispettare la tolleranza
-    AC2 (US-144). I passi 1 e 2 sono sincroni e sub-millisecondi; il passo 3
-    (await runtime.cancel) si completa entro il timeout del runtime.
+    The entire sequence must complete within ~500 ms to respect AC2 tolerance
+    (US-144). Steps 1 and 2 are synchronous and sub-millisecond; step 3
+    (await runtime.cancel) completes within runtime timeout.
 
     Args:
-        playback_task: Task asyncio in esecuzione per la riproduzione TTS.
-        tts_queue:     Coda asincrona con le frasi TTS non ancora pronunciate.
-        playback:      AudioPlayback per il drop immediato del buffer audio.
-        runtime:       FactoryRuntime da cui interrompere l'elaborazione LLM.
-        session_id:    Identificatore del turno corrente da cancellare.
+        playback_task: Asyncio task running TTS playback.
+        tts_queue:     Async queue with TTS sentences not yet spoken.
+        playback:      AudioPlayback for immediate audio buffer drop.
+        runtime:       FactoryRuntime from which to interrupt LLM processing.
+        session_id:    Current turn identifier to cancel.
 
     Returns:
-        True quando la sequenza e' completata.
+        True when the sequence is complete.
     """
-    # Passo 1: Stop TTS immediato
-    # cancel() sul task asyncio + abort() sul device sounddevice (drop, non drain)
+    # Step 1: Immediate TTS stop
+    # cancel() on asyncio task + abort() on sounddevice device (drop, not drain)
     playback_task.cancel()
-    # abort() e' sincrono (threading.Event.set() + sd.stop()); non usa await.
+    # abort() is synchronous (threading.Event.set() + sd.stop()); does not use await.
     playback.abort()
 
-    # Passo 2: Flush coda TTS — elimina frasi non ancora pronunciate
+    # Step 2: Flush TTS queue — discard sentences not yet spoken
     flushed = 0
     while not tts_queue.empty():
         try:
             tts_queue.get_nowait()
             flushed += 1
         except Exception:  # noqa: BLE001
-            # Queue vuota o chiusa nel frattempo: esci dal loop
+            # Queue empty or closed in the meantime: exit loop
             break
     if flushed:
-        logger.debug("cancel_turn: %d chunk TTS scartati dalla coda", flushed)
+        logger.debug("cancel_turn: %d TTS chunks discarded from the queue", flushed)
 
-    # Passo 3: Propaga cancel al runtime LLM
+    # Step 3: Propagate cancel to LLM runtime
     await runtime.cancel(session_id)
 
     logger.info(
-        "cancel_turn: sequenza completata (session_id=%s, tts_flushed=%d)",
+        "cancel_turn: sequence completed (session_id=%s, tts_flushed=%d)",
         session_id,
         flushed,
     )

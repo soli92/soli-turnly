@@ -1,6 +1,9 @@
 ---
 name: bootstrap-input-protocol
-description: Skill di raccolta input per il meta-prompt factory-bootstrap v2.12 (PATTERN §13). Espone (a) un Quick path via archetipi predefiniti per scenari comuni e (b) un Linear path A→G per scenari custom. Output strutturato: dict di input da passare alle skill bootstrap-* successive.
+description: >-
+  Skill di raccolta input per il meta-prompt factory-bootstrap v2.12 (PATTERN §13). Espone (a) un
+  Quick path via archetipi predefiniti per scenari comuni e (b) un Linear path A→G per scenari
+  custom. Output strutturato: dict di input da passare alle skill bootstrap-* successive.
 ---
 # Skill — Bootstrap input collection
 
@@ -188,7 +191,7 @@ voice_channel:
     voice: <chiedi: voce piper — default it_IT-paola-medium>
   runtime:
     provider: anthropic
-    llm_model: <chiedi — default claude-sonnet-4-6>
+    llm_model: <chiedi — default claude-sonnet-5-5>
   wake_word:
     enabled: <chiedi: true|false — default true>
     keyword: <chiedi se enabled — default prometeus>

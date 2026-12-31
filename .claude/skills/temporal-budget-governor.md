@@ -5,6 +5,10 @@ capability: EP-014
 opt_in: temporal.budget.enabled
 depends_on_skill: parallel-scheduling
 pattern_refs: [circuit-breaker, evaluator-optimizer, fail-closed]
+description: >-
+  Secondo asse di terminazione del loop evaluator-optimizer (EP-014): monitora il budget temporale
+  ed economico durante wave dispatch e iteration e comunica un verdict senza eseguirlo, per
+  limitare i costi di loop non convergenti.
 ---
 
 # Skill: temporal-budget-governor

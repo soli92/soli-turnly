@@ -1,45 +1,72 @@
 #!/usr/bin/env bash
 # =============================================================================
-# capture_screenshot.sh — tool deterministico capture_screenshot (EP-008, ADR-063 §D)
+# capture_screenshot.sh — deterministic tool capture_screenshot (EP-008, ADR-063 §D)
+
 # =============================================================================
 #
-# Parte della capability UX/UI Review (EP-008), allineata al pattern
-# [[thin-agents-fat-skills-refactor]]: questo è il TOOL (logica deterministica, no LLM).
-# La skill `screenshot-capture-protocol` e l'agente `ux-ui-reviewer` lo richiamano
-# per raccogliere evidenza visiva reale — questo file NON giudica: emette solo JSON puro.
+# Part of the UX/UI Review capability (EP-008), aligned to the pattern
+
+# [[thin-agents-fat-skills-refactor]]: this is the TOOL (deterministic logic, no LLM).
+
+# The `screenshot-capture-protocol` skill and the `ux-ui-reviewer` agent call it
+
+# to collect real visual evidence — this file DOES NOT judge: it just outputs pure JSON.
+
 #
-# Backing eseguibile per il tool `capture_screenshot` dichiarato in `ux-ui-reviewer.md`.
-# Risolve la root cause #1 di ADR-063 §Contesto (tool_uses: 0 da assenza di backing
-# eseguibile). Fail-loud su dipendenze mancanti: nessun degrado silenzioso (ADR-063 §A).
+# Backing executable for the `capture_screenshot` tool declared in `ux-ui-reviewer.md`.
+
+# Resolves root cause #1 of ADR-063 §Context (tool_uses: 0 from no backing
+
+# executable). Fail-loud on missing dependencies: no silent degradation (ADR-063 §A).
+
 #
 # ADR refs: ADR-063 §D (backing eseguibile), ADR-063 §A (fail-loud),
 #           ADR-008 (Playwright via Bash, no MCP).
 # Wiki: wiki/concepts/ux-ui-review-capability.md  [[ux-ui-review-capability]]
 #
 # -----------------------------------------------------------------------------
-# CONTRATTO INPUT (CLI)
-#   --target <string>              URL http/https | percorso file
-#   --viewports <string>           viewport da catturare, csv (default "desktop,mobile")
-#                                  valori riconosciuti: desktop (1280x800), mobile (375x812),
-#                                  tablet (768x1024), custom WxH (es. "1440x900")
-#   --out <dir>                    directory di output (default: directory corrente)
+# INPUT CONTRACT (CLI)
+
+#   --target <string>              URL http/https | file path
+#   --viewports <string>           viewports to capture, csv (default "desktop,mobile")
+#                                  recognized values: desktop (1280x800), mobile (375x812),
+
+#                                  tablet (768x1024), custom WxH (e.g. "1440x900")
+#   --out <dir> output directory (default: current directory)
+#   --stable-ms <int>              stability window (ms): the page is "stable" when
+#                                  document height, text length and number of nodes
+#                                  do not change for this time (default 1000)
+#   --settle-timeout <int>         maximum cap (ms) of the stability wait per viewport,
+#                                  beyond which the shot is taken anyway (default 10000)
+
 #
-# CONTRATTO OUTPUT (stdout, JSON puro)
-#   { target, screenshots:[{viewport, width, height, path}] }
+# OUTPUT CONTRACT (stdout, pure JSON)
+
+#   { target, stabile, screenshots:[{viewport, width, height, path, stabile, attesa_ms, motivo?}] }
+#   Before shooting: load + networkidle (best effort) + DOM stability (see above).
+#   `stabile: true`  -> the page stayed still for --stable-ms before the shot.
+#   `stabile: false` -> shot on timeout (--settle-timeout): `motivo` says why. The screenshot
+#                       may be NOT hydrated: whoever judges must declare it, not ignore it.
+#   top-level `stabile` = AND of all the viewports. Added fields: the existing consumers
+#   (which read viewport/width/height/path) do not break.
 #
 # EXIT CODES
-#   0  cattura completata
-#   1  errore tecnico (prerequisito mancante, target non raggiungibile, ecc.)
+#   0 captures completed
+
+#   1 technical error (missing prerequisite, target not reachable, etc.)
+
 # =============================================================================
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# 1. Parsing argomenti CLI
+# 1. CLI argument parsing
 # ---------------------------------------------------------------------------
 TARGET=""
 VIEWPORTS="desktop,mobile"
 OUT_DIR="."
+STABLE_MS="1000"
+SETTLE_TIMEOUT="10000"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,19 +76,24 @@ while [[ $# -gt 0 ]]; do
       VIEWPORTS="${2:-desktop,mobile}"; shift 2 ;;
     --out)
       OUT_DIR="${2:-.}"; shift 2 ;;
+    --stable-ms)
+      STABLE_MS="${2:-1000}"; shift 2 ;;
+    --settle-timeout)
+      SETTLE_TIMEOUT="${2:-10000}"; shift 2 ;;
     *)
-      echo "ERRORE: argomento sconosciuto '$1'. Uso: capture_screenshot.sh --target <url|path> [--viewports desktop,mobile] [--out <dir>]" >&2
+      echo "ERRORE: argomento sconosciuto '$1'. Uso: capture_screenshot.sh --target <url|path> [--viewports desktop,mobile] [--out <dir>] [--stable-ms N] [--settle-timeout N]" >&2
       exit 1 ;;
   esac
 done
 
 if [[ -z "$TARGET" ]]; then
-  echo "ERRORE: --target è obbligatorio. Uso: capture_screenshot.sh --target <url|path> [--viewports desktop,mobile] [--out <dir>]" >&2
+  echo "ERRORE: --target è obbligatorio. Uso: capture_screenshot.sh --target <url|path> [--viewports desktop,mobile] [--out <dir>] [--stable-ms N] [--settle-timeout N]" >&2
   exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Check prerequisiti — fail-loud, nessun degrado silenzioso (ADR-063 §A+§D)
+# 2. Check prerequisites — fail-loud, no silent degradation (ADR-063 §A+§D)
+
 # ---------------------------------------------------------------------------
 if ! command -v node &>/dev/null; then
   echo "Tool capture_screenshot richiede Node.js: non trovato." >&2
@@ -77,16 +109,18 @@ if ! npx playwright --version >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Creazione directory di output
+# 3. Creating output directory
+
 # ---------------------------------------------------------------------------
 mkdir -p "$OUT_DIR"
 
 # ---------------------------------------------------------------------------
-# 4. Cattura screenshot multi-viewport via Playwright (snippet Node inline)
+# 4. Capture multi-viewport screenshot via Playwright (Node inline snippet)
+
 #    Mappa viewport presets → dimensioni; supporta formato custom WxH.
-#    Output: JSON puro con array screenshots.
+#    Output: Pure JSON with array screenshots.
 # ---------------------------------------------------------------------------
-TARGET="$TARGET" VIEWPORTS="$VIEWPORTS" OUT_DIR="$OUT_DIR" node <<'NODE'
+TARGET="$TARGET" VIEWPORTS="$VIEWPORTS" OUT_DIR="$OUT_DIR" STABLE_MS="$STABLE_MS" SETTLE_TIMEOUT="$SETTLE_TIMEOUT" node <<'NODE'
 const { chromium } = require('playwright');
 const path = require('path');
 const fs = require('fs');
@@ -120,6 +154,49 @@ function safeName(s) {
   return s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
 }
 
+const stableMs = parseInt(process.env.STABLE_MS, 10);
+const settleTimeout = parseInt(process.env.SETTLE_TIMEOUT, 10);
+if (!(stableMs >= 0) || !(settleTimeout > 0)) {
+  process.stderr.write('ERRORE: --stable-ms deve essere >= 0 e --settle-timeout > 0 (interi, ms)\n');
+  process.exit(1);
+}
+
+// Wait for the page to be still: the signature (height, text length, number of nodes) does not change
+// for stableMs. A fixed threshold is avoided: a page that hydrates in 4 s and one in 400 ms both
+// work. On timeout it does NOT fail: it returns stabile=false with the reason.
+async function waitStable(page) {
+  const t0 = Date.now();
+  let motivo = null;
+  try {
+    await page.waitForLoadState('networkidle', { timeout: Math.min(settleTimeout, 15000) });
+  } catch (_) {
+    motivo = 'networkidle non raggiunto entro il timeout';
+  }
+  const sig = () => page.evaluate(() => {
+    const d = document;
+    return [
+      Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0),
+      d.body ? d.body.innerText.length : 0,
+      d.getElementsByTagName('*').length,
+    ].join('|');
+  });
+  let last = await sig();
+  let since = Date.now();
+  while (true) {
+    const now = Date.now();
+    if (now - since >= stableMs) {
+      return { stabile: motivo === null, attesa_ms: now - t0, motivo: motivo || undefined };
+    }
+    if (now - t0 >= settleTimeout) {
+      return { stabile: false, attesa_ms: now - t0,
+               motivo: (motivo ? motivo + '; ' : '') + 'pagina ancora in cambiamento allo scadere di ' + settleTimeout + ' ms (screenshot potenzialmente non idratato)' };
+    }
+    await page.waitForTimeout(200);
+    const cur = await sig();
+    if (cur !== last) { last = cur; since = Date.now(); }
+  }
+}
+
 const viewports = viewportsStr.split(',').map(v => v.trim()).filter(Boolean).map(parseViewport);
 
 (async () => {
@@ -135,6 +212,8 @@ const viewports = viewportsStr.split(',').map(v => v.trim()).filter(Boolean).map
       const page = await context.newPage();
       await page.goto(toUrl(target), { waitUntil: 'load', timeout: 30000 });
 
+      const st = await waitStable(page);
+
       const ts = Date.now();
       const filename = `screenshot_${safeName(vp.name)}_${ts}.png`;
       const filepath = path.join(outDir, filename);
@@ -146,10 +225,13 @@ const viewports = viewportsStr.split(',').map(v => v.trim()).filter(Boolean).map
         width: vp.width,
         height: vp.height,
         path: filepath,
+        stabile: st.stabile,
+        attesa_ms: st.attesa_ms,
+        ...(st.motivo ? { motivo: st.motivo } : {}),
       });
     }
 
-    const result = { target, screenshots };
+    const result = { target, stabile: screenshots.every(x => x.stabile), screenshots };
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     await browser.close();
     process.exit(0);

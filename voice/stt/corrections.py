@@ -1,12 +1,12 @@
-"""voice/stt/corrections.py — Dizionario di correzione post-STT per termini di dominio.
+"""voice/stt/corrections.py — Post-STT correction dictionary for domain terms.
 
-Applica sostituzioni esatte su token dopo la trascrizione faster-whisper.
-Il modello medium trascrive in italiano "puro" e normalizza termini tecnici
-inglesi verso parole italiane foneticamente simili (es. "task" → "tasche").
+Applies exact token substitutions after faster-whisper transcription.
+The medium model transcribes in "pure" Italian and normalizes English technical
+terms toward phonetically similar Italian words (e.g. "task" → "tasche").
 
-Fonte: sessione E2E 2026-07-10 (16 utterance, parlato italiano con termini factory).
+Source: E2E session 2026-07-10 (16 utterances, Italian speech with factory terms).
 
-Uso:
+Usage:
     from voice.stt.corrections import apply_corrections
     text = apply_corrections(raw_transcript)
 """
@@ -15,13 +15,13 @@ from __future__ import annotations
 import re
 
 # ---------------------------------------------------------------------------
-# Tabella correzioni: {pattern_regex: sostituzione}
-# Chiavi in lowercase; apply_corrections lavora su testo lowercased + ripristina case.
-# Ordine: prima le sostituzioni più lunghe/specifiche per evitare conflitti.
+# Correction table: {pattern_regex: replacement}
+# Keys in lowercase; apply_corrections works on lowercased text + restores case.
+# Order: longer/more specific substitutions first to avoid conflicts.
 # ---------------------------------------------------------------------------
 
 _CORRECTIONS: dict[str, str] = {
-    # Termini factory / kanban
+    # Factory / kanban terms
     r"\btasche\b": "task",
     r"\btask[ei]\b": "task",          # "taski", "taske"
     r"\bcamman\b": "kanban",
@@ -29,30 +29,30 @@ _CORRECTIONS: dict[str, str] = {
     r"\bcanban\b": "kanban",
     r"\bkamban\b": "kanban",
 
-    # Acronimi tecnici voce
+    # Voice technical acronyms
     r"\bvod\b": "VAD",
-    r"\bvat\b": "VAD",               # possibile variante
+    r"\bvat\b": "VAD",               # possible variant
     r"\bstt\b": "STT",
     r"\btts\b": "TTS",
     r"\bfsm\b": "FSM",
 
-    # Keyword handsfree (varianti fonetiche rilevate)
+    # Handsfree keyword (detected phonetic variants)
     r"\bin spree\b": "handsfree",
     r"\binspree\b": "handsfree",
-    r"\bspree\b": "handsfree",        # solo se isolata
+    r"\bspree\b": "handsfree",        # only when isolated
 
-    # Identificatori factory
+    # Factory identifiers
     r"\bep\s*-\s*0(\d{2})\b": r"EP-0\1",   # "ep - 044" → "EP-044"
     r"\bus\s*-\s*(\d+)\b": r"US-\1",
     r"\btsk\s*-\s*(\d+)\b": r"TSK-\1",
 
-    # Parole italiane mal trascritte
+    # Mis-transcribed Italian words
     r"\bdicionario\b": "dizionario",
     r"\bpedagoco\b": "pedagogo",
-    r"\bpedagogo\b": "pedagogo",      # no-op ma esplicita
+    r"\bpedagogo\b": "pedagogo",      # no-op but explicit
 }
 
-# Pre-compilazione regex per performance
+# Pre-compile regex for performance
 _COMPILED: list[tuple[re.Pattern, str]] = [
     (re.compile(pattern, re.IGNORECASE), replacement)
     for pattern, replacement in _CORRECTIONS.items()
@@ -60,13 +60,13 @@ _COMPILED: list[tuple[re.Pattern, str]] = [
 
 
 def apply_corrections(text: str) -> str:
-    """Applica il dizionario di correzione al testo trascritto.
+    """Apply the correction dictionary to transcribed text.
 
     Args:
-        text: testo grezzo da faster-whisper.
+        text: raw text from faster-whisper.
 
     Returns:
-        Testo corretto. Se nessuna correzione si applica, ritorna il testo invariato.
+        Corrected text. If no correction applies, returns the text unchanged.
     """
     if not text:
         return text
