@@ -1,6 +1,6 @@
 ---
 name: bootstrap-vcs-protocol
-description: Skill di VCS bootstrap operations (PATTERN §15, v2.8 esteso multi-repo v2.12). Stampa i comandi `git submodule add` (mai automatici, §7 r.14), crea `.gitmodules` placeholder, scrive `.factory-lock` se commit_coupling pin. Loop per-entry in multi-repo. Invocata dal meta-prompt factory-bootstrap dopo bootstrap-scaffolding-protocol.
+description: Skill di VCS bootstrap. Stampa i comandi git submodule add (mai automatici), crea .gitmodules placeholder, scrive .factory-lock se commit_coupling pin. Loop per-entry in multi-repo. Invocata da factory-bootstrap dopo bootstrap-scaffolding-protocol.
 ---
 # Skill — Bootstrap VCS operations
 
@@ -40,8 +40,12 @@ Stampa il comando da eseguire:
 ```bash
 cd <factory_dest_path>
 git submodule add <remote_url> <submodule_path>
+git config -f .gitmodules submodule.<submodule_path>.ignore dirty
 git commit -m "chore: add <name> as submodule (TSK-bootstrap)"
 ```
+
+La riga `ignore = dirty` evita che ogni `git status` sul padre apra un processo dentro il
+submodule (lint 4ax, `lint-checks-config.md`); lo spostamento del puntatore resta visibile.
 
 Se `remote_url` è empty (utente non l'ha fornito), avvisa: «Imposta `vcs.remote_url`
 in `factory.config.yaml.code_paths[<name>].vcs.remote_url` prima di eseguire

@@ -1,21 +1,21 @@
 """
-voice/runtime/mock_adapter.py — MockAdapter: implementazione di test di FactoryRuntime.
+voice/runtime/mock_adapter.py — MockAdapter: test implementation of FactoryRuntime.
 
-Non usa nessun LLM esterno: risponde con un echo del testo ricevuto.
-Utile per test unitari, CI, sviluppo offline e verifica della pipeline vocale
-senza dipendenze da Anthropic SDK o da un modello attivo.
+Does not use any external LLM: responds with an echo of the received text.
+Useful for unit tests, CI, offline development, and voice pipeline verification
+without Anthropic SDK or an active model dependencies.
 
-Contratto rispettato (§7.2):
-  - Acknowledgment emesso immediatamente come primo evento.
-  - Latenza simulata di 300 ms dopo l'Acknowledgment (simula latenza LLM minima).
-  - Controllo cancel dopo la latenza simulata.
-  - SpokenSummary con echo del testo trascritto.
-  - Artifact(kind="text") per il canale visivo.
-  - Done() chiude il turno.
-  - cancel() idempotente, stesso pattern di CustomLoopAdapter.
-  - aclose() pulisce il dizionario _cancelled.
+Contract honored (§7.2):
+  - Acknowledgment emitted immediately as the first event.
+  - Simulated 300 ms latency after Acknowledgment (simulates minimum LLM latency).
+  - Cancel check after simulated latency.
+  - SpokenSummary with echo of transcribed text.
+  - Artifact(kind="text") for the visual channel.
+  - Done() closes the turn.
+  - cancel() idempotent, same pattern as CustomLoopAdapter.
+  - aclose() cleans up the _cancelled dictionary.
 
-Nessun import di 'anthropic' o di qualunque altro LLM.
+No import of 'anthropic' or any other LLM.
 """
 from __future__ import annotations
 
@@ -35,18 +35,18 @@ from voice.runtime.factory_runtime import (
 
 logger = logging.getLogger(__name__)
 
-# Latenza simulata in secondi — corrisponde ai 300 ms richiesti dalla spec.
+# Simulated latency in seconds — matches the 300 ms required by the spec.
 _MOCK_LATENCY_S: float = 0.3
 
 
 class MockAdapter(FactoryRuntime):
     """
-    Adapter di test — echo deterministico, nessun LLM.
+    Test adapter — deterministic echo, no LLM.
 
-    Sequenza eventi emessi da submit():
+    Event sequence emitted by submit():
       Acknowledgment → (300 ms) → SpokenSummary → Artifact → Done
 
-    Utilizzo tipico::
+    Typical usage::
 
         from voice.config import load_config
         from voice.runtime.mock_adapter import MockAdapter
@@ -62,97 +62,97 @@ class MockAdapter(FactoryRuntime):
 
     def __init__(self, config: VoiceConfig) -> None:
         """
-        Inizializza il MockAdapter.
+        Initialize MockAdapter.
 
         Args:
-            config: VoiceConfig letta da factory.config.yaml. Accettata per
-                    compatibilità di firma con FactoryRuntime; non viene usata.
+            config: VoiceConfig read from factory.config.yaml. Accepted for
+                    FactoryRuntime signature compatibility; not used.
         """
-        # config non viene usata — ricevuta solo per compatibilità firma (§7).
+        # config is not used — received only for signature compatibility (§7).
         self._config = config
-        # _cancelled: dict[session_id → bool] — flag per cancel() idempotente.
-        # Il generator submit() controlla il flag dopo la latenza simulata.
+        # _cancelled: dict[session_id → bool] — flag for idempotent cancel().
+        # The submit() generator checks the flag after simulated latency.
         self._cancelled: dict[str, bool] = {}
 
     # ------------------------------------------------------------------
-    # submit() — async generator (contratto §7)
+    # submit() — async generator (contract §7)
     # ------------------------------------------------------------------
 
     async def submit(  # type: ignore[override]
-        self, text: str, session_id: str
+        self, text: str, session_id: str, thread: str | None = None
     ) -> AsyncGenerator[RuntimeEvent, None]:
         """
-        Emette una sequenza deterministica di eventi in risposta al testo ricevuto.
+        Emit a deterministic sequence of events in response to received text.
 
-        Sequenza:
-          1. Acknowledgment("ricevuto, elaboro in modalita' mock...") — immediato.
-          2. asyncio.sleep(300 ms) — simula latenza LLM minima.
-          3. Controllo cancel: se cancel() e' stato chiamato, termina pulitamente.
-          4. SpokenSummary(f"Hai detto: {text}") — echo parlato.
-          5. Artifact(kind="text", content=f"[MOCK] Input: {text}") — canale visivo.
-          6. Done() — chiude il turno.
+        Sequence:
+          1. Acknowledgment("ricevuto, elaboro in modalita' mock...") — immediate.
+          2. asyncio.sleep(300 ms) — simulates minimum LLM latency.
+          3. Cancel check: if cancel() was called, exit cleanly.
+          4. SpokenSummary(f"Hai detto: {text}") — spoken echo.
+          5. Artifact(kind="text", content=f"[MOCK] Input: {text}") — visual channel.
+          6. Done() — closes the turn.
 
         Args:
-            text: testo trascritto dall'STT (direttiva utente).
-            session_id: identificatore univoco del turno (es. UUID).
+            text: text transcribed by STT (user directive).
+            session_id: unique turn identifier (e.g. UUID).
 
         Yields:
             RuntimeEvent: Acknowledgment → SpokenSummary → Artifact → Done
         """
-        # Inizializza (o resetta) il flag di cancel per questa sessione
+        # Initialize (or reset) the cancel flag for this session
         self._cancelled[session_id] = False
-        logger.debug("MockAdapter.submit: avvio sessione=%s", session_id)
+        logger.debug("MockAdapter.submit: starting session=%s", session_id)
 
-        # --- 1. Acknowledgment immediato (contratto §7.2) ---
+        # --- 1. Immediate Acknowledgment (contract §7.2) ---
         yield Acknowledgment("ricevuto, elaboro in modalita' mock...")
 
-        # --- 2. Simula latenza LLM minima ---
+        # --- 2. Simulate minimum LLM latency ---
         await asyncio.sleep(_MOCK_LATENCY_S)
 
-        # --- 3. Controllo cancel (barge-in, Fase 3 US-144) ---
+        # --- 3. Cancel check (barge-in, Phase 3 US-144) ---
         if self._cancelled.get(session_id):
             logger.info(
-                "MockAdapter: sessione %s cancellata dopo latenza simulata", session_id
+                "MockAdapter: session %s cancelled after simulated latency", session_id
             )
             return
 
-        # --- 4. SpokenSummary — echo del testo trascritto ---
+        # --- 4. SpokenSummary — echo of transcribed text ---
         yield SpokenSummary(f"Hai detto: {text}")
 
-        # --- 5. Artifact — canale visivo (MAI al TTS, contratto §4.2 / US-145 AC3) ---
+        # --- 5. Artifact — visual channel (NEVER to TTS, contract §4.2 / US-145 AC3) ---
         yield Artifact(kind="text", content=f"[MOCK] Input: {text}")
 
-        # --- 6. Done — chiude il turno ---
+        # --- 6. Done — closes the turn ---
         yield Done()
-        logger.debug("MockAdapter.submit: sessione=%s completata", session_id)
+        logger.debug("MockAdapter.submit: session=%s completed", session_id)
 
     # ------------------------------------------------------------------
-    # cancel() — idempotente
+    # cancel() — idempotent
     # ------------------------------------------------------------------
 
     async def cancel(self, session_id: str) -> None:
         """
-        Imposta il flag di cancel per la sessione indicata.
+        Set the cancel flag for the given session.
 
-        Idempotente: chiamarlo su una session_id non attiva, gia' completata o gia'
-        cancellata non genera eccezioni (contratto §7.2).
+        Idempotent: calling on an inactive, already completed, or already
+        cancelled session_id does not raise (contract §7.2).
 
         Args:
-            session_id: identificatore della sessione da interrompere.
+            session_id: identifier of the session to interrupt.
         """
         self._cancelled[session_id] = True
-        logger.debug("MockAdapter.cancel: richiesto per sessione=%s", session_id)
+        logger.debug("MockAdapter.cancel: requested for session=%s", session_id)
 
     # ------------------------------------------------------------------
-    # aclose() — rilascio risorse, idempotente
+    # aclose() — resource release, idempotent
     # ------------------------------------------------------------------
 
     async def aclose(self) -> None:
         """
-        Pulisce il dizionario _cancelled e rilascia lo stato interno.
+        Clear the _cancelled dictionary and release internal state.
 
-        Idempotente: chiamarlo piu' volte e' sicuro.
-        Dopo aclose() l'istanza non deve essere riutilizzata.
+        Idempotent: calling multiple times is safe.
+        After aclose() the instance must not be reused.
         """
         self._cancelled.clear()
         logger.debug("MockAdapter.aclose: risorse rilasciate")

@@ -1,6 +1,6 @@
 ---
 name: publisher-protocol
-description: Protocollo provider-agnostic per i Publisher (PATTERN §17, v2.10). 5 fasi (Bootstrap → Discovery → Plan/Gate → Publish → Log). Invoca una skill <provider>-mapping per la traduzione concreta.
+description: Protocollo provider-agnostic per i Publisher (PATTERN §17, v2.10). 5 fasi (Bootstrap → Discovery → Plan/Gate → Publish → Log). Invoca una skill PROVIDER-mapping per la traduzione concreta.
 ---
 # Protocollo Publisher (provider-agnostic)
 

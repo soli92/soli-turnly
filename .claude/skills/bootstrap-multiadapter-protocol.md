@@ -1,6 +1,6 @@
 ---
 name: bootstrap-multiadapter-protocol
-description: Skill di scaffolding multi-adapter per il meta-prompt factory-bootstrap v2.13 (PATTERN §12.0-§12.4). Legge il registry `adapters/<name>/manifest.yaml`, risolve i template condizionali, scaffolda nei `<adapter_folder>` della factory generata. Supporta scaffolding parallelo di più adapter nello stesso bootstrap.
+description: Skill di scaffolding multi-adapter per factory-bootstrap. Legge il registry adapters/{name}/manifest.yaml, risolve template condizionali, scaffolda negli {adapter_folder} della factory. Supporta scaffolding parallelo di piu' adapter.
 ---
 # Skill — Bootstrap multi-adapter scaffolding
 
@@ -38,11 +38,26 @@ config_adapters_block: [<entry-yaml>, ...]   # da scrivere in factory.config.yam
 ## Fase 0 — Discovery del registry
 
 1. Read `<adapter_registry_path>/README.md` per lista adapter disponibili.
-2. Read `<adapter_registry_path>/<name>/manifest.yaml` per ciascun `<name>` in
+2. Read `<adapter_registry_path>/capability-matrix.yaml` (capability × runtime).
+3. Read `<adapter_registry_path>/<name>/manifest.yaml` per ciascun `<name>` in
    `adapters_selected`.
-3. Verifica `manifest.contract_version >= 2.13` per ciascuno (compat check).
-4. Calcola `maturity` aggregata: se uno solo è `manifest-only`, lo segnala come
+4. Verifica `manifest.contract_version >= 2.13` per ciascuno (compat check).
+5. Calcola `maturity` aggregata: se uno solo è `manifest-only`, lo segnala come
    warning ma procede.
+6. **Fase 0.5 — Capability / orchestration gate (Sprint 1)**:
+   - Richiedi `orchestration.profile` ∈ `{native, sequential, external, viewer}`.
+   - Se `maturity: full` e `contract_version` è major/minor indietro rispetto a
+     `factory.config.yaml.pattern_version` → **ERROR** (usa `core` o catch-up).
+   - Se `orchestration.profile: viewer` e l'utente ha chiesto topology con
+     `routing.*.agent` / develop → **WARNING**: viewer non è writer L2–L5;
+     consiglia Claude/Cursor/Aider.
+   - Se `orchestration.profile: external` → **WARNING**: L2–L5 bloccati finché
+     non esiste un runner FS sync (documentato nel manifest).
+   - Se `maturity: core` → **WARNING**: EP opt-in v2.14+ fuori scaffold guarantee;
+     elenca capability dalla matrix che richiedono fan-out/hooks e non sono
+     coperte.
+   - Opzionale: esegui `python3 tools/adapters/check-adapter-lag.py` dalla root
+     del meta-framework e include stdout nel report Fase 6.
 
 ## Fase 1 — Selezione adapter (se non già in input)
 
@@ -52,12 +67,12 @@ Se `adapters_selected` è vuoto o assente, chiedi all'utente:
 SELEZIONA ADAPTER DA SCAFFOLDARE (multi-select):
 
 Disponibili (registry adapters/):
-  [x] claude       (full, reference)          — .claude/
-  [ ] cursor       (full)                     — .cursor/
-  [ ] aider        (full)                     — .aider/
-  [ ] openai       (partial — setup.py stub)  — .openai/
-  [ ] gemini       (manifest-only)            — .gemini/
-  [ ] chatgpt      (manifest-only)            — .chatgpt/
+  [x] claude       (full, native)             — .claude/
+  [ ] cursor       (full, sequential)         — .cursor/
+  [ ] aider        (core-LTS, sequential)     — .aider/
+  [ ] openai       (partial, external)        — .openai/
+  [ ] gemini       (manifest-only, viewer)    — .gemini/
+  [ ] chatgpt      (manifest-only, viewer)    — .chatgpt/
 
 Default raccomandato: [claude] (single-adapter).
 Multi-adapter use case: scegli 2+ se l'utente userà più runtime (es. team con Claude
@@ -160,19 +175,20 @@ MULTI-ADAPTER SCAFFOLDING — REPORT
 ==================================
 Adapter scaffoldati: <N>
 
-| Adapter | Folder    | Maturity      | File creati |
-|---------|-----------|---------------|-------------|
-| claude  | .claude/  | full          | 45          |
-| cursor  | .cursor/  | full          | 38          |
-| aider   | .aider/   | full          | 23          |
-| openai  | .openai/  | partial       | 8           |
-| gemini  | .gemini/  | manifest-only | 1 (README)  |
+| Adapter | Folder    | Maturity      | Profile     | File creati |
+|---------|-----------|---------------|-------------|-------------|
+| claude  | .claude/  | full          | native      | 45          |
+| cursor  | .cursor/  | full          | sequential  | 38          |
+| aider   | .aider/   | core          | sequential  | 23          |
+| openai  | .openai/  | partial       | external    | 8           |
+| gemini  | .gemini/  | manifest-only | viewer      | 1 (README)  |
 
 Warning:
-  - openai: maturity partial. Esegui `python .openai/setup.py` post-bootstrap per
-    creare gli Assistant via OpenAI API (richiede OPENAI_API_KEY).
-  - gemini: maturity manifest-only. Scaffolding manuale richiesto (vedi
-    .gemini/README.md).
+  - aider: core-LTS — EP v2.14+ non nello scaffold guarantee.
+  - openai: profile external — L2–L5 bloccati senza runner FS sync; esegui
+    `python .openai/setup.py` per Assistants (OPENAI_API_KEY).
+  - gemini/chatgpt: viewer — query/lettura only; non usare come writer.
+  - check-adapter-lag: vedi output di `tools/adapters/check-adapter-lag.py`.
 
 factory.config.yaml.adapters[] aggiornato con <N> entry.
 

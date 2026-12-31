@@ -58,7 +58,7 @@ documentato in [[chunked-extraction-pipeline]] (concept derivato da `raw/figma-e
 Costanti (allineate al pattern [[chunked-extraction-pipeline]]):
 
 ```
-MODEL            = "claude-sonnet-4-6"        # o successivo, parametrizzabile
+MODEL            = "claude-sonnet-5-5"        # o successivo, parametrizzabile
 MAX_CONCURRENCY  = 3                          # chunk in parallelo
 MAX_RETRIES      = 2                          # tentativi per chunk in errore
 RETRY_BASE_DELAY = 1500 ms                    # base exponential backoff

@@ -1,6 +1,6 @@
 # Skill: wiki-keeper-worker-protocol
 
-**Versione:** v2.27 | **Invocata da:** wiki-keeper (sub-agent parallelo)
+**Versione:** v2.37 (EP-056: `plan_reasoning` CoT) | **Invocata da:** wiki-keeper (sub-agent parallelo)
 **Scope:** read-only — questa skill non scrive su disco (invariante del worker)
 
 Protocollo operativo del `wiki-keeper-worker`. Descrive input, output, vincoli e
@@ -63,7 +63,8 @@ Produrre **un solo blocco JSON** conforme allo schema `ingest-protocol` Fase 1:
       "cite": ["<txt_path>#<sezione>"],
       "low_relevance": false,
       "action": "create|update",
-      "target_path": "wiki/<namespace>/<slug>.md"
+      "target_path": "wiki/<namespace>/<slug>.md",
+      "plan_reasoning": "<rationale conciso (CoT, EP-056 US-202): perché la pagina, entità/concetti chiave, relazioni con altre pagine proposte/esistenti>"
     }
   ],
   "gaps_opened": [
@@ -85,6 +86,12 @@ Produrre **un solo blocco JSON** conforme allo schema `ingest-protocol` Fase 1:
 
 **Nessun testo libero fuori dal JSON.** L'output è consumato machine-readable dal
 `wiki-keeper` nell'aggregazione parallela.
+
+**`plan_reasoning` (EP-056 US-202)**: ogni `proposed_pages[i]` DEVE includere un
+`plan_reasoning` conciso (1-2 frasi) che espone il ragionamento CoT dietro la pagina —
+non è testo di riempimento ma l'input strutturato che il `wiki-keeper` usa nella Fase 1.ter
+per costruire il piano di scrittura coerente (ordine, wikilink, terminologia). Riduce
+allucinazione e incoerenza dei wikilink nella generazione (Fase 3).
 
 ---
 

@@ -3,6 +3,7 @@ command: code-search
 version: v2.36
 requires: code_intelligence.l2_semantic.enabled
 description: "Ricerca semantica L2 su indice codice symbol-level (EP-054, PATTERN §33.3). Richiede code_intelligence.l2_semantic.enabled: true."
+argument-hint: "<query> [--top=<N>] [--lang=<language>]"
 ---
 
 Comando della capability Code Intelligence Index (EP-054, opt-in). Invoca
@@ -284,5 +285,5 @@ I sotto-comandi `status` e la ricerca diretta non producono entry in `wiki/log.m
 - `tools/code-intelligence/index-code.py` — indexer LanceDB (EP-054, TSK-460)
 - `.claude/skills/wiki-search-protocol.md` §5 «Source: code» — contratto thin-skill per agenti
 - `factory.config.yaml` blocco `code_intelligence:` — configurazione del layer
-- `PATTERN.md §33` — Code Intelligence Stack (EP-054)
+- `PATTERN-capabilities.md §33` — Code Intelligence Stack (EP-054)
 - `wiki/runbooks/code-intelligence.md` — prerequisiti installazione

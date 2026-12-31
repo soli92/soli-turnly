@@ -4,6 +4,8 @@ version: v2.19
 capability: EP-016
 pattern_ref: PATTERN §23
 adr: [ADR-052, ADR-053, ADR-056]
+superseded_by: tools/fleet-observer/observe.py --load
+description: Misura il complexity budget di PATTERN.md a 5 step (conta sezioni ##, calcola delta, applica regola N:1 PATTERN §23.1) per tenere sostenibile il contesto. Emette verdict pass/warn/fail informativo. Invocata da Lint Check 4v e dal meta-comando /complexity-budget check.
 ---
 
 # Skill: complexity-budget-check
@@ -20,10 +22,12 @@ totale, ADR-056 §A). `fail` è solo un livello di severità informativa più al
 
 ## Step 1 — Read PATTERN
 
-Leggi `PATTERN.md` e conta le sezioni top-level `##`:
+Leggi `PATTERN.md` **e i moduli della sua tabella `## Moduli`** (US-319: §12+ vivono in
+`PATTERN-<nome>.md`; elenco via `tools/lint/pattern_modules.py`, mai un glob) e conta le
+sezioni top-level `##` sull'insieme:
 
 - **Include**: tutti i `## §X — <titolo>` e `## <titolo>` senza namespace.
-- **Esclude (whitelist, ADR-052 §C)**: TOC/index, esempi inline, `## Storia roadmap`,
+- **Esclude (whitelist, ADR-052 §C)**: TOC/index (inclusa la tabella `## Moduli` dell'indice), esempi inline, `## Storia roadmap`,
   `## Fonti`, `## Note`, e `## §23` stessa (self-referential per design, ADR-052 §C §F).
 - **Output**: `sections_current = int`, `sections_list = [slug, ...]`.
 

@@ -1,1 +1,1 @@
-# voice/tools — Strumenti CLI per il modulo voice (registrazione campioni, diagnostica)
+# voice/tools — CLI tools for the voice module (sample recording, diagnostics)

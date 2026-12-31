@@ -1,13 +1,13 @@
-"""FasterWhisperSTT — implementazione STT via faster-whisper (CTranslate2).
+"""FasterWhisperSTT — STT implementation via faster-whisper (CTranslate2).
 
-Uso consigliato dalla state machine (asyncio.to_thread NON richiesto: transcribe
-e' gia' async e delega internamente il blocco bloccante):
+Recommended usage from the state machine (asyncio.to_thread NOT required: transcribe
+is already async and internally delegates the blocking call):
 
     stt = FasterWhisperSTT(model_size="base", language="it")
     text = await stt.transcribe(audio_bytes, sample_rate=16000)
 
-La dipendenza `faster-whisper` e' opzionale: viene importata lazily al primo
-transcribe. Se assente viene sollevata ImportError con istruzioni di installazione.
+The `faster-whisper` dependency is optional: imported lazily on first transcribe.
+If missing, ImportError is raised with installation instructions.
 """
 from __future__ import annotations
 
@@ -26,33 +26,33 @@ logger = logging.getLogger(__name__)
 
 
 class FasterWhisperSTT(BaseSTT):
-    """STT basata su faster-whisper (Whisper quantizzato via CTranslate2).
+    """STT based on faster-whisper (Whisper quantized via CTranslate2).
 
-    Il modello viene caricato in modo lazy al primo ``transcribe`` per rispettare
-    il principio no-op quando ``voice_channel.enabled: false`` nella factory config.
+    The model is loaded lazily on the first ``transcribe`` call to honor
+    the no-op principle when ``voice_channel.enabled: false`` in factory config.
 
-    Attributi:
-        model_size: Taglia del modello Whisper (tiny | base | small | medium | large).
-        language: Codice lingua ISO 639-1 da passare al modello (default "it").
+    Attributes:
+        model_size: Whisper model size (tiny | base | small | medium | large).
+        language: ISO 639-1 language code passed to the model (default "it").
 
     Model selection:
-        Selezionato da ``config.stt.model``, passato come ``model_size=`` al costruttore.
-        Il parametro ``model_size`` NON va rinominato: e' interfaccia stabile.
+        Selected from ``config.stt.model``, passed as ``model_size=`` to the constructor.
+        The ``model_size`` parameter must NOT be renamed: it is a stable interface.
 
     Performance notes (CPU M1, int8):
-        medium: latenza STT ~2s mediana; ~0.8s su GPU float16
-        small:  latenza STT ~1s mediana; ~0.3s su GPU float16
+        medium: STT latency ~2s median; ~0.8s on GPU float16
+        small:  STT latency ~1s median; ~0.3s on GPU float16
 
     Tradeoff:
-        ``medium`` riduce significativamente il WER su vocabolario tecnico factory
-        (nomi artefatti, comandi kanban). ``small`` preferibile su hardware CPU-only
-        con RAM < 8GB.
+        ``medium`` significantly reduces WER on factory technical vocabulary
+        (artifact names, kanban commands). ``small`` preferable on CPU-only hardware
+        with RAM < 8GB.
 
     Download on-demand:
-        Se il modello non e' in cache locale faster-whisper lo scarica
-        automaticamente al primo ``transcribe``. Nessuna azione richiesta.
+        If the model is not in the local faster-whisper cache it is downloaded
+        automatically on the first ``transcribe``. No action required.
 
-    Riferimento: ``wiki/runbooks/voice-channel.md`` — sezione "Model selection".
+    Reference: ``wiki/runbooks/voice-channel.md`` — "Model selection" section.
     """
 
     def __init__(
@@ -66,33 +66,33 @@ class FasterWhisperSTT(BaseSTT):
         self._language = language
         self._no_speech_threshold = no_speech_prob_threshold
         self._compression_ratio_threshold = compression_ratio_threshold
-        # _model e' None finche' non viene invocato il primo transcribe (lazy load).
+        # _model is None until the first transcribe is invoked (lazy load).
         self._model = None
 
     # ------------------------------------------------------------------
-    # Metodi privati (eseguiti in thread via asyncio.to_thread)
+    # Private methods (run in thread via asyncio.to_thread)
     # ------------------------------------------------------------------
 
     def _ensure_model_loaded(self) -> None:
-        """Carica WhisperModel se non gia' caricato.
+        """Load WhisperModel if not already loaded.
 
-        Solleva ImportError esplicita se faster-whisper non e' installato.
-        Questo metodo viene chiamato dentro _transcribe_sync, che gira su un
-        thread separato, quindi e' safe fare I/O bloccante qui.
+        Raises explicit ImportError if faster-whisper is not installed.
+        This method is called inside _transcribe_sync, which runs on a
+        separate thread, so blocking I/O here is safe.
         """
         if self._model is not None:
             return
         try:
-            from faster_whisper import WhisperModel  # noqa: PLC0415 (lazy import intenzionale)
+            from faster_whisper import WhisperModel  # noqa: PLC0415 (intentional lazy import)
         except ImportError as exc:
             raise ImportError(
-                "faster-whisper non e' installato. "
-                "Installa i voice extras con: pip install 'soli-voice[voice]' "
-                "oppure: pip install faster-whisper"
+                "faster-whisper is not installed. "
+                "Install the voice extras with: pip install 'soli-voice[voice]' "
+                "or: pip install faster-whisper"
             ) from exc
 
         logger.info(
-            "Caricamento modello faster-whisper '%s' (device=cpu, compute_type=int8) ...",
+            "Loading faster-whisper model '%s' (device=cpu, compute_type=int8) ...",
             self._model_size,
         )
         self._model = WhisperModel(
@@ -100,30 +100,30 @@ class FasterWhisperSTT(BaseSTT):
             device="cpu",
             compute_type="int8",
         )
-        logger.info("Modello faster-whisper '%s' caricato.", self._model_size)
+        logger.info("faster-whisper model '%s' loaded.", self._model_size)
 
     def _transcribe_sync(self, audio: np.ndarray, sample_rate: int) -> str:  # noqa: ARG002
-        """Esegue la trascrizione sincrona (da invocare via asyncio.to_thread).
+        """Run synchronous transcription (invoke via asyncio.to_thread).
 
         Args:
-            audio: Array numpy float32 mono, valori in [-1.0, 1.0].
-            sample_rate: Frequenza di campionamento (passata per firma; faster-whisper
-                         assume 16 kHz internamente, ma il parametro e' tenuto per
-                         compatibilita' con chiamate future che potrebbero resamplarle).
+            audio: Mono float32 numpy array, values in [-1.0, 1.0].
+            sample_rate: Sample rate (kept for signature compatibility; faster-whisper
+                         assumes 16 kHz internally, but the parameter is retained for
+                         future calls that might resample).
 
         Returns:
-            Testo trascritto con i segmenti concatenati e separati da spazio singolo.
+            Transcribed text with segments concatenated and separated by a single space.
         """
         self._ensure_model_loaded()
         segments, _info = self._model.transcribe(
             audio,
             language=self._language,
             beam_size=5,
-            condition_on_previous_text=False,  # previene loop di ripetizione su silenzio
-            no_speech_threshold=0.6,           # threshold interna Whisper (complementare al gate primario)
+            condition_on_previous_text=False,  # prevents repetition loops on silence
+            no_speech_threshold=0.6,           # internal Whisper threshold (complements primary gate)
         )
-        # Gate primario per-segmento: scarta se no_speech_prob >= soglia OR compression_ratio >= soglia (US-169).
-        # Log WARNING obbligatorio per ogni segmento — costruisce il campione di calibrazione C6.
+        # Primary per-segment gate: discard if no_speech_prob >= threshold OR compression_ratio >= threshold (US-169).
+        # Mandatory WARNING log per segment — builds the C6 calibration sample.
         parts = []
         for seg in segments:
             is_speech = (
@@ -144,55 +144,55 @@ class FasterWhisperSTT(BaseSTT):
         return " ".join(parts)
 
     # ------------------------------------------------------------------
-    # Interfaccia pubblica (BaseSTT)
+    # Public interface (BaseSTT)
     # ------------------------------------------------------------------
 
     async def transcribe(self, audio_bytes: bytes, sample_rate: int = 16000) -> str:
-        """Trascrive l'audio in testo in modo asincrono.
+        """Transcribe audio to text asynchronously.
 
-        Converte i byte PCM int16 in numpy float32 normalizzato, poi delega la
-        chiamata bloccante a faster-whisper in un thread separato tramite
-        ``asyncio.to_thread``, senza bloccare l'event loop principale.
+        Converts PCM int16 bytes to normalized float32 numpy, then delegates the
+        blocking faster-whisper call to a separate thread via ``asyncio.to_thread``,
+        without blocking the main event loop.
 
         Args:
-            audio_bytes: Audio grezzo in formato PCM int16 little-endian.
-                         Se vuoto (b""), restituisce stringa vuota immediatamente.
-            sample_rate: Frequenza di campionamento in Hz (default 16000).
+            audio_bytes: Raw audio in PCM int16 little-endian format.
+                         If empty (b""), returns an empty string immediately.
+            sample_rate: Sample rate in Hz (default 16000).
 
         Returns:
-            Testo trascritto. Stringa vuota se ``audio_bytes`` e' vuoto.
+            Transcribed text. Empty string if ``audio_bytes`` is empty.
 
         Raises:
-            ImportError: Se faster-whisper non e' installato (install voice extras).
+            ImportError: If faster-whisper is not installed (install voice extras).
         """
         if not audio_bytes:
             return ""
 
-        # Converti PCM int16 → numpy float32 normalizzato in [-1.0, 1.0].
+        # Convert PCM int16 → normalized float32 numpy in [-1.0, 1.0].
         audio_int16 = np.frombuffer(audio_bytes, dtype=np.int16)
         audio_float32 = audio_int16.astype(np.float32) / 32768.0
 
-        # Gate RMS pre-Whisper: scarta audio silenzioso prima di invocare il modello.
-        # Whisper hallucina testo tipo "Sottotitoli a cura di..." su silenzio con
-        # alta confidenza (no_speech_prob basso), quindi il gate energetico è essenziale.
+        # Pre-Whisper RMS gate: discard silent audio before invoking the model.
+        # Whisper hallucinates text like "Sottotitoli a cura di..." on silence with
+        # high confidence (low no_speech_prob), so the energy gate is essential.
         rms = float(np.sqrt(np.mean(audio_float32 ** 2)))
         if rms < 0.008:
-            logger.debug("STT: audio scartato — RMS troppo basso (%.4f < 0.008)", rms)
+            logger.debug("STT: audio discarded — RMS too low (%.4f < 0.008)", rms)
             return ""
 
         result = await asyncio.to_thread(self._transcribe_sync, audio_float32, sample_rate)
 
-        # Blocklist pattern di hallucination Whisper noti (subtitle-style).
+        # Blocklist of known Whisper hallucination patterns (subtitle-style).
         _hallucination_tokens = ("sottotitoli", "iscriviti al canale", "grazie per l'attenzione", "qtss")
         result_lower = result.lower()
         if any(tok in result_lower for tok in _hallucination_tokens):
-            logger.debug("STT: testo scartato — hallucination pattern %r", result[:40])
+            logger.debug("STT: text discarded — hallucination pattern %r", result[:40])
             return ""
 
-        # Dizionario correzioni post-STT (termini di dominio factory).
+        # Post-STT correction dictionary (factory domain terms).
         from voice.stt.corrections import apply_corrections  # noqa: PLC0415
         corrected = apply_corrections(result)
         if corrected != result:
-            logger.debug("STT: correzione applicata %r → %r", result[:50], corrected[:50])
+            logger.debug("STT: correction applied %r → %r", result[:50], corrected[:50])
 
         return corrected

@@ -1,5 +1,5 @@
 ---
-description: Invoca il functional oracle su un TSK FE o un'app (EP-018, ADR-067). Esegue functional-oracle-protocol (serve app + Playwright + asserzioni binarie + critic advisory) e ritorna verdict pass | conditional | reject. Funziona indipendentemente da fe_correctness.functional_oracle.enabled (esecuzione esplicita = volontà esplicita).
+description: Invoca functional-oracle-protocol (serve app + Playwright + asserzioni + critic) su un TSK FE o un'app. Ritorna verdict pass|conditional|reject. Funziona indipendentemente da fe_correctness.functional_oracle.enabled (esecuzione esplicita = volonta' esplicita).
 argument-hint: <TSK-id|app> [--dry-run] [--ephemeral]
 allowed-tools: Read, Write, Edit, Bash, Glob
 ---

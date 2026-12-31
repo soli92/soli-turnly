@@ -1,26 +1,26 @@
 """
-voice/voice_consumer.py — Bridge STT→tutor→TTS non supervisionato.
+voice/voice_consumer.py — Unsupervised STT→tutor→TTS bridge.
 
-Monitora voice-out.json in modo event-driven (watchdog primario, polling
-fallback) e invia ogni risposta LLM al TTS piper (PiperTTS + AudioPlayback).
+Monitors voice-out.json event-driven (watchdog primary, polling
+fallback) and sends each LLM response to piper TTS (PiperTTS + AudioPlayback).
 
-Chiude il loop STT→tutor→TTS senza intervento manuale:
-  1. La state machine (FSM) scrive la trascrizione su voice-in.json.
-  2. Claude Code legge voice-in.json, elabora, scrive voice-out.json:
-         {"id": "<turn_id>", "response": "<testo risposta LLM>"}
-  3. VoiceConsumer legge voice-out.json → estrae "response" → TTS → audio.
+Closes the STT→tutor→TTS loop without manual intervention:
+  1. The state machine (FSM) writes the transcription to voice-in.json.
+  2. Claude Code reads voice-in.json, processes, writes voice-out.json:
+         {"id": "<turn_id>", "response": "<LLM response text>"}
+  3. VoiceConsumer reads voice-out.json → extracts "response" → TTS → audio.
 
-Invarianti fondamentali (EP-046 C3, feedback_voice_pipe_response_field):
-  - Campo letto: data.get("response", "") — MAI "text" (TTS silenzioso se "text").
-  - Guard su stringa vuota: log WARNING + skip; nessun TTS silenzioso.
-  - Loop event-driven: FSEvents su macOS / inotify su Linux via watchdog
-    se disponibile; fallback su polling ogni pipe_poll_ms (default 100ms).
-  - Errori TTS non propagati: log ERROR + continua il loop.
-  - Compatibile con EP-046 C7 (session-owner stub via VoiceSessionManager).
+Fundamental invariants (EP-046 C3, feedback_voice_pipe_response_field):
+  - Field read: data.get("response", "") — NEVER "text" (silent TTS if "text").
+  - Empty string guard: log WARNING + skip; no silent TTS.
+  - Event-driven loop: FSEvents on macOS / inotify on Linux via watchdog
+    if available; fallback to polling every pipe_poll_ms (default 100ms).
+  - TTS errors not propagated: log ERROR + continue loop.
+  - Compatible with EP-046 C7 (session-owner stub via VoiceSessionManager).
 
-Parametri TTS da config (voice_channel.tts.*):
-  - tts.voice     — nome modello piper (default it_IT-riccardo-medium)
-  - tts.model_dir — directory file .onnx (default: PIPER_MODEL_DIR o cwd)
+TTS parameters from config (voice_channel.tts.*):
+  - tts.voice     — piper model name (default it_IT-riccardo-medium)
+  - tts.model_dir — .onnx file directory (default: PIPER_MODEL_DIR or cwd)
 
 Uso:
     from voice.voice_consumer import VoiceConsumer
@@ -30,7 +30,7 @@ Uso:
     consumer = VoiceConsumer(cfg)
     asyncio.run(consumer.run())
 
-Oppure come processo standalone:
+Or as standalone process:
     python -m voice.voice_consumer [--config path/factory.config.yaml]
 """
 from __future__ import annotations
@@ -42,8 +42,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 # ---------------------------------------------------------------------------
-# Import guard watchdog — opzionale (specchio di runtime/file_pipe_adapter.py)
-# Nessun ImportError se watchdog non installato: si usa il percorso fallback.
+# Watchdog import guard — optional (mirror of runtime/file_pipe_adapter.py)
+# No ImportError if watchdog not installed: use fallback path.
 # ---------------------------------------------------------------------------
 try:
     from watchdog.observers import Observer
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Path costanti — allineate a file_pipe_adapter.py e side_channel.py
+# Constant paths — aligned with file_pipe_adapter.py and side_channel.py
 # ---------------------------------------------------------------------------
 
 _PIPE_DIR = SOLI_VOICE_DIR
@@ -74,61 +74,61 @@ _OUTBOX   = _PIPE_DIR / "voice-out.json"
 
 class VoiceConsumer:
     """
-    Consumer bridge STT→tutor→TTS non supervisionato (EP-046).
+    Unsupervised STT→tutor→TTS consumer bridge (EP-046).
 
-    Monitora voice-out.json per nuove risposte LLM e le invia al TTS piper
-    via PiperTTS (sintesi) + AudioPlayback (riproduzione).
+    Monitors voice-out.json for new LLM responses and sends them to piper TTS
+    via PiperTTS (synthesis) + AudioPlayback (playback).
 
     Invarianti:
-      - Campo letto: data.get("response", "") — MAI "text".
-      - Guard su stringa vuota → log WARNING + skip.
-      - Loop event-driven (watchdog primario, polling fallback).
-      - Errori TTS → log ERROR, loop continua.
-      - EP-046 C7: VoiceSessionManager stub no-op istanziato.
+      - Field read: data.get("response", "") — NEVER "text".
+      - Empty string guard → log WARNING + skip.
+      - Event-driven loop (watchdog primary, polling fallback).
+      - TTS errors → log ERROR, loop continues.
+      - EP-046 C7: VoiceSessionManager stub no-op instantiated.
 
     Args:
-        config: VoiceConfig caricata da factory.config.yaml.
+        config: VoiceConfig loaded from factory.config.yaml.
     """
 
     def __init__(self, config: "VoiceConfig") -> None:
         self._config = config
         rt = config.runtime
-        # Intervallo polling fallback in secondi (da pipe_poll_ms in config)
+        # Fallback polling interval in seconds (from pipe_poll_ms in config)
         self._poll_ms: float = getattr(rt, "pipe_poll_ms", 100) / 1000.0
-        # Sample rate output piper-tts — allineato a state_machine.py (tts_sr)
+        # piper-tts output sample rate — aligned with state_machine.py (tts_sr)
         self._tts_sr: int = 22050
-        # ID dell'ultimo turno processato — filtra duplicati su loop rapido
+        # Last processed turn ID — filters duplicates on fast loop
         self._last_id: Optional[str] = None
-        # Session-owner stub (EP-046 C7, US-170): no-op nell'implementazione corrente
+        # Session-owner stub (EP-046 C7, US-170): no-op in current implementation
         self._session_manager = VoiceSessionManager()
 
         _PIPE_DIR.mkdir(parents=True, exist_ok=True)
 
         if not _WATCHDOG_AVAILABLE:
             logger.info(
-                "watchdog non disponibile: VoiceConsumer usa polling a %dms",
+                "watchdog not available: VoiceConsumer uses polling at %dms",
                 int(self._poll_ms * 1000),
             )
 
     # ------------------------------------------------------------------
-    # Entry point pubblico
+    # Public entry point
     # ------------------------------------------------------------------
 
     async def run(self) -> None:
-        """Loop principale event-driven. Blocca fino a Ctrl+C.
+        """Main event-driven loop. Blocks until Ctrl+C.
 
-        Inizializza TTS e Playback (lazy — nessun import piper/sounddevice
-        a livello modulo), poi entra nel ciclo di attesa su voice-out.json.
+        Initialize TTS and Playback (lazy — no piper/sounddevice import
+        at module level), then enters wait cycle on voice-out.json.
 
-        Per ogni nuova risposta:
-          1. Legge data.get("response", "")
-          2. Guard su vuoto → skip (nessun TTS silenzioso)
-          3. Sintetizza via PiperTTS
-          4. Riproduce via AudioPlayback
-          5. Errori TTS → log ERROR + continua
+        For each new response:
+          1. Read data.get("response", "")
+          2. Empty guard → skip (no silent TTS)
+          3. Synthesize via PiperTTS
+          4. Play via AudioPlayback
+          5. TTS errors → log ERROR + continue
 
         Raises:
-            ImportError: se piper-tts o sounddevice non sono installati.
+            ImportError: if piper-tts or sounddevice are not installed.
         """
         logger.info("VoiceConsumer: avvio — attesa risposte su %s", _OUTBOX)
 
@@ -136,7 +136,7 @@ class VoiceConsumer:
             tts = self._build_tts()
             playback = self._build_playback()
         except ImportError as exc:
-            logger.error("VoiceConsumer: dipendenze TTS non disponibili: %s", exc)
+            logger.error("VoiceConsumer: TTS dependencies not available: %s", exc)
             raise
 
         logger.info(
@@ -153,14 +153,14 @@ class VoiceConsumer:
             logger.info("VoiceConsumer: interruzione da Ctrl+C — loop terminato")
 
     # ------------------------------------------------------------------
-    # Lazy build dipendenze TTS e Playback
+    # Lazy build TTS and Playback dependencies
     # ------------------------------------------------------------------
 
     def _build_tts(self):
-        """Istanzia PiperTTS con i parametri da voice_channel.tts.* in config.
+        """Instantiate PiperTTS with parameters from voice_channel.tts.* in config.
 
-        Import lazy: nessun import di piper-tts a livello modulo (backward compat
-        con ambienti senza extras[voice]).
+        Lazy import: no piper-tts import at module level (backward compat
+        with environments without extras[voice]).
         """
         from voice.tts.piper_tts import PiperTTS  # noqa: PLC0415
         return PiperTTS(
@@ -169,37 +169,37 @@ class VoiceConsumer:
         )
 
     def _build_playback(self):
-        """Istanzia AudioPlayback con la VoiceConfig corrente.
+        """Instantiate AudioPlayback with current VoiceConfig.
 
-        Import lazy: nessun import di sounddevice a livello modulo.
+        Lazy import: no sounddevice import at module level.
         """
         from voice.audio.playback import AudioPlayback  # noqa: PLC0415
         return AudioPlayback(self._config)
 
     # ------------------------------------------------------------------
-    # Attesa event-driven o polling
+    # Event-driven or polling wait
     # ------------------------------------------------------------------
 
     async def _wait_for_response(self) -> dict:
-        """Attende il prossimo voice-out.json valido e non duplicato.
+        """Wait for next valid, non-duplicate voice-out.json.
 
-        Usa watchdog (FSEvents su macOS / inotify su Linux) se disponibile;
-        fallback su polling ogni pipe_poll_ms altrimenti.
+        Uses watchdog (FSEvents on macOS / inotify on Linux) if available;
+        polling fallback every pipe_poll_ms otherwise.
 
-        Non ritorna mai None: blocca fino a dato valido e nuovo.
+        Never returns None: blocks until valid new data.
         """
         if _WATCHDOG_AVAILABLE:
             return await self._wait_watchdog()
         return await self._wait_polling()
 
     async def _wait_watchdog(self) -> dict:
-        """Attende voice-out.json via watchdog (event-driven, latenza < 10ms).
+        """Wait for voice-out.json via watchdog (event-driven, latency < 10ms).
 
-        Crea un Observer per ogni attesa; al receive dell'evento legge l'outbox.
-        Se l'ID è già processato o il file non è valido, itera con pausa 100ms
-        (evita busy-loop su edge case con file stale).
+        Creates an Observer per wait; on event receive reads outbox.
+        If ID already processed or file invalid, iterate with 100ms pause
+        (avoids busy-loop on stale file edge case).
 
-        Pattern speculare a file_pipe_adapter.py._await_watchdog().
+        Mirror pattern of file_pipe_adapter.py._await_watchdog().
         """
         while True:
             loop = asyncio.get_running_loop()
@@ -218,8 +218,8 @@ class VoiceConsumer:
             observer.schedule(_Handler(), str(_PIPE_DIR), recursive=False)
             observer.start()
             try:
-                # Race-check: il file potrebbe essere già presente prima
-                # che l'observer venga avviato — imposta subito l'evento.
+                # Race-check: file may already be present before
+                # observer starts — set event immediately.
                 if _OUTBOX.exists():
                     ev.set()
                 await ev.wait()
@@ -230,15 +230,15 @@ class VoiceConsumer:
             data = self._read_outbox()
             if data is not None:
                 return data
-            # File presente ma ID già processato o JSON non valido — pausa
-            # breve prima di rientrare nel loop per evitare busy-spin.
+            # File present but ID already processed or invalid JSON — pause
+            # briefly before re-entering loop to avoid busy-spin.
             await asyncio.sleep(0.1)
 
     async def _wait_polling(self) -> dict:
-        """Attende voice-out.json via polling ogni _poll_ms.
+        """Wait for voice-out.json via polling every _poll_ms.
 
-        Percorso fallback quando watchdog non è disponibile.
-        Loop con sleep ogni pipe_poll_ms (default 100ms).
+        Fallback path when watchdog is not available.
+        Loop with sleep every pipe_poll_ms (default 100ms).
         """
         while True:
             data = self._read_outbox()
@@ -247,21 +247,21 @@ class VoiceConsumer:
             await asyncio.sleep(self._poll_ms)
 
     # ------------------------------------------------------------------
-    # Lettura e validazione outbox
+    # Outbox read and validation
     # ------------------------------------------------------------------
 
     def _read_outbox(self) -> Optional[dict]:
-        """Legge voice-out.json e filtra turni già processati.
+        """Read voice-out.json and filter already-processed turns.
 
-        Invariante campo: legge "response" (non "text") — il campo viene
-        estratto in _handle_response; qui si valida solo struttura e ID.
+        Field invariant: reads "response" (not "text") — field is
+        extracted in _handle_response; here only structure and ID are validated.
 
         Returns:
-            dict con contenuto outbox se:
-              - il file esiste
-              - il JSON è valido
-              - data["id"] è diverso da self._last_id (nuovo turno)
-            None altrimenti (file assente / JSON non valido / ID duplicato).
+            dict with outbox content if:
+              - file exists
+              - JSON is valid
+              - data["id"] differs from self._last_id (new turn)
+            None otherwise (missing file / invalid JSON / duplicate ID).
         """
         if not _OUTBOX.exists():
             return None
@@ -269,48 +269,48 @@ class VoiceConsumer:
             data = json.loads(_OUTBOX.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return None
-        # Filtra ID già processati — evita doppio TTS su file non ancora rimosso
+        # Filter already-processed IDs — avoid double TTS on file not yet removed
         turn_id = data.get("id")
         if turn_id is not None and turn_id == self._last_id:
             return None
         return data
 
     # ------------------------------------------------------------------
-    # Gestione risposta: TTS + playback
+    # Response handling: TTS + playback
     # ------------------------------------------------------------------
 
     async def _handle_response(self, data: dict, tts, playback) -> None:
-        """Estrae "response", fa guard su vuoto, sintetizza e riproduce.
+        """Extract "response", guard on empty, synthesize and play.
 
-        Invariante campo (feedback_voice_pipe_response_field):
-            Legge data.get("response", "") — MAI data.get("text", "").
-            Il campo "text" è quello scritto su voice-in.json (trascrizione
-            STT); "response" è la risposta LLM su voice-out.json.
-            Leggere il campo sbagliato produce TTS silenzioso.
+        Field invariant (feedback_voice_pipe_response_field):
+            Reads data.get("response", "") — NEVER data.get("text", "").
+            Field "text" is written to voice-in.json (STT transcription
+            ); "response" is the LLM response on voice-out.json.
+            Reading the wrong field produces silent TTS.
 
-        Guard stringa vuota: log WARNING + return (nessun TTS silenzioso).
+        Empty string guard: log WARNING + return (no silent TTS).
 
-        Errori TTS/Playback: log ERROR + return (non propagati — il loop
-        deve continuare anche in caso di errore piper o sounddevice).
+        TTS/Playback errors: log ERROR + return (not propagated — loop
+        must continue even on piper or sounddevice error).
 
         Args:
-            data:     dict letto da voice-out.json.
-            tts:      PiperTTS istanza per la sintesi vocale.
-            playback: AudioPlayback istanza per la riproduzione audio.
+            data:     dict read from voice-out.json.
+            tts:      PiperTTS instance for speech synthesis.
+            playback: AudioPlayback instance for audio playback.
         """
         turn_id = data.get("id")
-        # Aggiorna last_id prima del TTS: se TTS crasha, non rielaboriamo
-        # lo stesso turno al prossimo giro (guard duplicati).
+        # Update last_id before TTS: if TTS crashes, do not reprocess
+        # same turn on next iteration (duplicate guard).
         self._last_id = turn_id
 
-        # Invariante campo "response" (NON "text") — feedback_voice_pipe_response_field
+        # Field invariant "response" (NOT "text") — feedback_voice_pipe_response_field
         response = data.get("response", "")
 
-        # Guard su stringa vuota → nessun TTS silenzioso (DoD invariante)
+        # Empty string guard → no silent TTS (DoD invariant)
         if not response or not response.strip():
             logger.warning(
-                "VoiceConsumer: risposta vuota per turno %r — skip TTS "
-                "(nessun audio silenzioso)",
+                "VoiceConsumer: empty response for turn %r — skipping TTS "
+                "(no silent audio)",
                 turn_id,
             )
             return
@@ -320,32 +320,32 @@ class VoiceConsumer:
             turn_id, len(response),
         )
 
-        # Rimuove l'outbox dopo lettura (pulizia protocollo file-pipe)
+        # Remove outbox after read (file-pipe protocol cleanup)
         try:
             _OUTBOX.unlink(missing_ok=True)
         except OSError as exc:
-            logger.debug("VoiceConsumer: pulizia outbox fallita (non bloccante): %s", exc)
+            logger.debug("VoiceConsumer: outbox cleanup failed (non-blocking): %s", exc)
 
-        # Sintesi TTS + riproduzione audio.
-        # Errori non propagati: il loop deve continuare su errori TTS (DoD).
+        # TTS synthesis + audio playback.
+        # Errors not propagated: loop must continue on TTS errors (DoD).
         try:
             audio = await asyncio.to_thread(tts.synthesize, response)
             if audio is not None and len(audio) == 0:
                 logger.warning(
-                    "VoiceConsumer: sintesi TTS ha prodotto audio vuoto "
-                    "per turno %r — skip playback",
+                    "VoiceConsumer: TTS synthesis produced empty audio "
+                    "for turn %r — skipping playback",
                     turn_id,
                 )
                 return
             await asyncio.to_thread(playback.play, audio, self._tts_sr)
             logger.info(
-                "VoiceConsumer: turno %r — riproduzione completata", turn_id
+                "VoiceConsumer: turn %r — playback completed", turn_id
             )
         except Exception as exc:  # noqa: BLE001
             logger.error(
-                "VoiceConsumer: errore TTS/playback per turno %r: %s", turn_id, exc
+                "VoiceConsumer: TTS/playback error for turn %r: %s", turn_id, exc
             )
-            # Non propagare: il loop deve continuare su errori TTS (DoD)
+            # Do not propagate: loop must continue on TTS errors (DoD)
 
 
 # ---------------------------------------------------------------------------
@@ -353,14 +353,14 @@ class VoiceConsumer:
 # ---------------------------------------------------------------------------
 
 def _cli_main() -> None:
-    """Entry point per esecuzione standalone: python -m voice.voice_consumer."""
+    """Entry point for standalone execution: python -m voice.voice_consumer."""
     import argparse
     import sys
 
     parser = argparse.ArgumentParser(
         description=(
-            "VoiceConsumer — bridge STT→tutor→TTS non supervisionato (EP-046).\n"
-            "Monitora voice-out.json e invia ogni risposta LLM al TTS piper."
+            "VoiceConsumer — unsupervised STT→tutor→TTS bridge (EP-046).\n"
+            "Monitors voice-out.json and sends each LLM response to piper TTS."
         )
     )
     parser.add_argument(
@@ -368,15 +368,15 @@ def _cli_main() -> None:
         default=None,
         metavar="PATH",
         help=(
-            "Percorso esplicito a factory.config.yaml "
-            "(default: risale il filesystem dalla cwd)"
+            "Explicit path to factory.config.yaml "
+            "(default: walk up filesystem from cwd)"
         ),
     )
     parser.add_argument(
         "--log-level",
         default=None,
         metavar="LEVEL",
-        help="Override log level: DEBUG | INFO | WARNING (default: da voice_channel.log_level)",
+        help="Override log level: DEBUG | INFO | WARNING (default: from voice_channel.log_level)",
     )
     args = parser.parse_args()
 
@@ -404,4 +404,10 @@ def _cli_main() -> None:
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    for _s in (_sys.stdout, _sys.stderr):  # console Windows cp1252: forza utf-8
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     _cli_main()

@@ -1,64 +1,78 @@
-"""voice/vad/wake_word.py — Rilevatore wake word "Prometeus" via openWakeWord.
+"""voice/vad/wake_word.py — detector of the «prometeus» keyword (TSK-1233).
 
-Importabile senza openwakeword installato: l'import avviene lazily
-dentro load(), non a livello modulo. Il costruttore non fallisce
-su ambienti privi di openwakeword; il fallimento avviene solo alla
-prima chiamata a load().
+It recognises the word, not the timbre. The TSK-1207 detector compared the mean FFT spectrum of
+80 ms windows with that of the first 256 ms of the samples: on real audio it never fired (that
+stretch of the samples is silence) and, once the sample was fixed, it fired on 42 speech pieces
+out of 99. The mean spectrum does not keep the order of the sounds: «prometeus» and «suetemorp»
+have the same spectrum.
 
-Strategia di rilevamento:
-  1. (Primario) openwakeword.Model con custom_verifier_models: computa
-     embedding dei sample positivi e usa cosine similarity a runtime.
-  2. (Fallback) Se l'API custom_verifier_models non e' disponibile nella
-     versione installata, ripega su cosine similarity manuale tra spettro
-     FFT del chunk corrente e quelli dei sample registrati.
+Approach (option A, chosen by the user on 2026-11-26):
+  1. every sample is trimmed with the silero VAD (`faster_whisper.vad`), so what counts is where the
+     word falls and not where the file starts; a sample without speech is an error, not a silence print;
+  2. the trimmed sample becomes a sequence of openWakeWord speech embeddings (Google
+     speech_embedding: 96 dimensions every 80 ms, trained to tell speech sounds apart);
+  3. the audio to judge becomes a sequence of the same kind; a subsequence DTW looks for the
+     sample wherever it falls inside the audio, and the distance is the mean cost along the path
+     (1 - cosine per frame). The sequence keeps the order of the sounds.
+  It fires if the minimum distance against the samples is <= `soglia_dtw`.
 
-Per installare le dipendenze:
-    pip install -e ".[voice]"  # include openwakeword>=0.6.0
+The threshold is NOT measured: until AC2 of TSK-1233 derives it from the curve on real labelled
+audio, `PROVISIONAL_DTW_THRESHOLD` applies, with its provenance in `THRESHOLD_PROVENANCE`.
 
-Uso tipico:
-    from voice.vad.wake_word import WakeWordDetector
-    from voice.audio.capture import AudioCapture
+Everything is local: ONNX models already downloaded with openwakeword, no network, nothing is
+written to disk. The module can be imported without openwakeword: the import happens in `load()`.
 
+Usage:
     detector = WakeWordDetector("voice/wake_word_samples")
     detector.load()
-    capture = AudioCapture(config)
-    capture.start()
-    await detector.wait_for_wake_word(capture)
-    capture.stop()
+    detector.detect_segment(audio)        # a whole segment (review gate)
+    detector.process_chunk(chunk)          # streaming, 80 ms at a time (turn-based channel)
 """
 from __future__ import annotations
 
 import asyncio
+import logging
+import queue
+import threading
 import wave
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import numpy as np
 
 if TYPE_CHECKING:
     from voice.audio.capture import AudioCapture
 
+log = logging.getLogger(__name__)
+
+SR = 16000
+PAD_S = 0.5                 # silence added on both sides of samples and segments: the embedding looks at 760 ms
+STREAM_WINDOW_S = 2.0     # how much history the streaming path looks at
+RMS_SILENCE = 0.003        # below this energy the stream is not judged
+
+# Threshold on the DTW distance (0 = identical, lower = stricter).
+PROVISIONAL_DTW_THRESHOLD = 0.45
+THRESHOLD_PROVENANCE = (
+    "provvisoria, NON misurata su parlato reale etichettato: sonda del 2026-11-26 con embedding centrati. "
+    "Positivi: i 5 campioni del maintainer, uno escluso a turno, massimo 0,396 (campioni troncati a 2 s). "
+    "Negativi: gli stessi rovesciati, minimo 0,528; parlato sintetico di `say` (6 voci it_IT, con "
+    "«prometeo» e «promemoria»), minimo 0,500; rumore bianco, minimo 0,794. Va sostituita dal valore "
+    "ricavato dalla curva di AC2 (TSK-1233)."
+)
+
 
 # ---------------------------------------------------------------------------
-# Utility: distanza di edit Levenshtein
+# Utility: Levenshtein edit distance
 # ---------------------------------------------------------------------------
 
 def levenshtein(a: str, b: str) -> int:
-    """Distanza di edit Levenshtein tra due stringhe (case-sensitive).
+    """Levenshtein edit distance between two strings (case-sensitive).
 
-    Confronto case-insensitive deve essere applicato dal chiamante
+    Case-insensitive comparison must be applied by caller
     (es. ``levenshtein(a.lower(), b.lower())``).
 
-    Algoritmo DP ottimizzato a due array: spazio O(min(len(a), len(b))).
-    Nessuna dipendenza esterna.
-
-    Args:
-        a: Prima stringa.
-        b: Seconda stringa.
-
-    Returns:
-        Numero minimo di operazioni di inserimento, cancellazione o
-        sostituzione di singoli caratteri per trasformare ``a`` in ``b``.
+    Two-array optimized DP algorithm: O(min(len(a), len(b))) space.
+    No external dependencies.
 
     Examples:
         >>> levenshtein("prometeus", "prometeus")
@@ -81,23 +95,120 @@ def levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
+# ---------------------------------------------------------------------------
+# Pure functions: trimming, WAV, DTW
+# ---------------------------------------------------------------------------
+
+def load_wav(path: Path) -> np.ndarray:
+    """WAV int16/int32, mono or stereo, at 16 kHz -> mono float32 in [-1, 1]."""
+    with wave.open(str(path), "rb") as wf:
+        n, channels, width, sr = wf.getnframes(), wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
+        raw = wf.readframes(n)
+    if sr != SR:
+        raise ValueError(f"{path}: sample rate {sr} Hz, expected {SR}")
+    if width == 2:
+        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif width == 4:
+        x = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2_147_483_648.0
+    else:
+        raise ValueError(f"{path}: sample width {width} bytes, expected 2 or 4")
+    return x.reshape(-1, channels)[:, 0] if channels > 1 else x
+
+
+def vad_silero(audio: np.ndarray) -> List[dict]:
+    """Speech stretches [{start, end}] in samples, using faster_whisper's silero VAD (local)."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: PLC0415
+    return get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=200, speech_pad_ms=60))
+
+
+def trim(audio: np.ndarray, vad: Callable[[np.ndarray], List[dict]]) -> Optional[np.ndarray]:
+    """From the first to the last speech stretch; None if the VAD finds no speech."""
+    stretches = vad(audio)
+    if not stretches:
+        return None
+    return audio[int(stretches[0]["start"]):int(stretches[-1]["end"])]
+
+
+def touches_end(audio: np.ndarray, vad: Callable[[np.ndarray], List[dict]], margin_s: float = 0.05) -> bool:
+    """True if speech reaches within `margine_s` of the end: the word may be truncated."""
+    stretches = vad(audio)
+    return bool(stretches) and int(stretches[-1]["end"]) >= len(audio) - int(margin_s * SR)
+
+
+def with_margins(audio: np.ndarray, pad_s: float = PAD_S) -> np.ndarray:
+    pad = np.zeros(int(pad_s * SR), dtype=np.float32)
+    return np.concatenate([pad, audio.astype(np.float32), pad])
+
+
+def _normalize(x: np.ndarray) -> np.ndarray:
+    n = np.linalg.norm(x, axis=1, keepdims=True)
+    return x / np.where(n == 0, 1.0, n)
+
+
+STEPS = ((1, 1), (1, 2), (2, 1))   # slope between 1/2 and 2: no model frame stretched to infinity
+
+
+def dtw_subsequence(model: np.ndarray, sequence: np.ndarray, center: Optional[np.ndarray] = None) -> float:
+    """Mean cost of the best alignment of `modello` (n, d) inside `sequenza` (m, d).
+
+    Free start and end on the sequence: the model is looked for wherever it falls. Cost per frame
+    1 - cosine; steps (1,1), (1,2), (2,1), so the speaking rate can vary between half
+    and double but no frame repeats without limit (with free steps white noise reached
+    0.125 against positives up to 0.137: probe of 2026-11-26). `centro` is subtracted from the frames
+    before the cosine: raw embeddings have a strong common component (all distances between 0.04
+    and 0.24) that flattens the differences between sounds. Among the predecessors the
+    lowest mean cost is chosen; the result is the accumulated cost divided by the frames of the path.
+    inf if no alignment is possible.
+    """
+    if len(model) == 0 or len(sequence) == 0:
+        return float("inf")
+    if center is not None:
+        model, sequence = model - center, sequence - center
+    C = 1.0 - _normalize(model) @ _normalize(sequence).T
+    n, m = C.shape
+    # The inner loop runs on Python lists: per-scalar numpy indexing costs far more.
+    Cl = C.tolist()
+    inf = float("inf")
+    D = [[inf] * m for _ in range(n)]
+    L = [[0.0] * m for _ in range(n)]
+    D[0], L[0] = Cl[0][:], [1.0] * m                # free start
+    for i in range(1, n):
+        Ci, Di, Li = Cl[i], D[i], L[i]
+        for j in range(1, m):
+            best, lung = inf, 0.0
+            for di, dj in STEPS:
+                a, b = i - di, j - dj
+                if a >= 0 and b >= 0:
+                    la = L[a][b]
+                    if la and D[a][b] / la < (best / lung if lung else inf):
+                        best, lung = D[a][b], la
+            if lung:
+                Di[j], Li[j] = best + Ci[j], lung + 1
+    D, L = np.array(D), np.array(L)
+    last_row = np.where(L[-1] > 0, D[-1] / np.where(L[-1] > 0, L[-1], 1.0), np.inf)
+    return float(last_row.min())                      # free end
+
+
+# ---------------------------------------------------------------------------
+# Detector
+# ---------------------------------------------------------------------------
+
+# Maximum wait on a single get() of the microphone queue.
+FRAME_WAIT_S = 0.2
+
+
 class WakeWordDetector:
-    """Rilevatore wake word basato su openWakeWord con custom verifier.
-
-    Usa il custom verifier di openWakeWord: calcola la cosine similarity
-    tra l'embedding del chunk audio in ingresso e gli embedding pre-computati
-    dei sample positivi registrati per la parola chiave.
-
-    Se openwakeword non e' installato, il costruttore non fallisce; il
-    fallimento avviene solo alla chiamata a load().
+    """Keyword detector: openWakeWord embeddings + DTW against the trimmed samples.
 
     Args:
-        samples_dir: Directory radice contenente le subdirectory per keyword.
-                     Pattern atteso: <samples_dir>/<keyword>/sample_NN.wav
-                     Es.: voice/wake_word_samples/prometeus/sample_01.wav
-        keyword:     Parola chiave da rilevare (default 'prometeus').
-        sensitivity: Soglia di similarity/confidenza [0.0-1.0] (default 0.5).
-                     Valori piu' alti = meno falsi positivi, piu' falsi negativi.
+        samples_dir: root of the samples, `<samples_dir>/<keyword>/*.wav` (16 kHz).
+        keyword: keyword (default «prometeus»).
+        sensitivity: not used by this detector (it was the cosine threshold of TSK-1207); it stays
+            in the signature for existing callers.
+        min_detections: consecutive evaluations under the threshold to confirm, streaming only.
+        soglia_dtw: threshold on the distance; None = `PROVISIONAL_DTW_THRESHOLD`.
+        vad: function audio -> speech stretches; default silero (faster_whisper).
+        extractor: function int16 audio -> embedding (k, 96); default openWakeWord, injectable for tests.
     """
 
     def __init__(
@@ -106,311 +217,171 @@ class WakeWordDetector:
         keyword: str = "prometeus",
         sensitivity: float = 0.5,
         min_detections: int = 2,
+        soglia_dtw: Optional[float] = None,
+        *,
+        vad: Optional[Callable[[np.ndarray], List[dict]]] = None,
+        extractor: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ) -> None:
         self._samples_dir = Path(samples_dir)
         self._keyword = keyword
         self._sensitivity = sensitivity
-        self._min_detections = max(1, min_detections)  # almeno 1 chunk positivo
+        self._min_detections = max(1, min_detections)
+        self.soglia_dtw = PROVISIONAL_DTW_THRESHOLD if soglia_dtw is None else float(soglia_dtw)
+        self._vad = vad
+        self._extractor = extractor
+        self._af = None                       # openwakeword AudioFeatures, streaming
+        self.models: List[np.ndarray] = []
+        self.center: Optional[np.ndarray] = None
+        self.last_distance: float = float("inf")
+        self._consecutive = 0
+        self._loaded = False
 
-        # Valorizzati da load()
-        self._sample_embeddings: List[np.ndarray] = []
-        self._loaded: bool = False
-
-    # ------------------------------------------------------------------
-    # Caricamento campioni
-    # ------------------------------------------------------------------
+    # -- loading ------------------------------------------------------
 
     def load(self) -> None:
-        """Carica i sample WAV dalla samples_dir e computa gli embedding openWakeWord.
-
-        I file WAV devono trovarsi in:
-            <samples_dir>/<keyword>/sample_NN.wav
-
-        Percorso primario:
-            Crea un openwakeword.Model con custom_verifier_models, che calcola
-            internamente gli embedding dei sample positivi.
-
-        Fallback (se custom_verifier_models non e' disponibile nell'API):
-            Calcola manualmente le firme spettrali FFT dei sample e le usa
-            per cosine similarity in process_chunk().
+        """Trim the samples and compute their embedding sequences.
 
         Raises:
-            ImportError:     Se openwakeword non e' installato.
-            FileNotFoundError: Se la directory sample non esiste o e' vuota.
+            ImportError: openwakeword (or faster_whisper for the VAD) not installed.
+            FileNotFoundError: samples directory missing or without WAV files.
+            ValueError: a sample without speech (it would be a silence print).
         """
         if self._loaded:
             return
+        if self._extractor is None:
+            try:
+                from openwakeword.utils import AudioFeatures  # noqa: PLC0415
+            except ImportError as exc:
+                raise ImportError(
+                    "openwakeword not found. Install the voice dependencies:\n"
+                    "    pip install 'openwakeword>=0.6.0'"
+                ) from exc
+            af = AudioFeatures(inference_framework="onnx")
+            self._extractor = lambda pcm: af._get_embeddings(pcm)
+            self._af = AudioFeatures(inference_framework="onnx")
+        if self._vad is None:
+            self._vad = vad_silero
 
-        # Import lazy: openwakeword e' importato solo qui, mai a livello modulo.
-        # Garantisce l'importabilita' del modulo su ambienti senza openwakeword.
-        try:
-            import openwakeword  # noqa: PLC0415
-        except ImportError as exc:
-            raise ImportError(
-                "openwakeword non trovato. Installa le dipendenze vocali:\n"
-                "    pip install 'openwakeword>=0.6.0'\n"
-                "oppure incluso nel gruppo voice:\n"
-                "    pip install -e '.[voice]'"
-            ) from exc
-
-        keyword_dir = self._samples_dir / self._keyword
-        if not keyword_dir.exists():
+        directory = self._samples_dir / self._keyword
+        if not directory.exists():
             raise FileNotFoundError(
-                f"Directory sample non trovata: {keyword_dir}\n"
-                "Registra i campioni prima con:\n"
-                "    python voice/tools/record_samples.py"
+                f"Samples directory not found: {directory}\n"
+                "Record the samples with:\n    python voice/tools/record_samples.py"
             )
-
-        wav_paths = sorted(keyword_dir.glob("*.wav"))
-        if not wav_paths:
+        paths = sorted(directory.glob("*.wav"))
+        if not paths:
             raise FileNotFoundError(
-                f"Nessun file WAV trovato in {keyword_dir}\n"
-                "Registra i campioni con:\n"
-                "    python voice/tools/record_samples.py"
+                f"No WAV file found in {directory}\n"
+                "Record the samples with:\n    python voice/tools/record_samples.py"
             )
-
-        # Per keyword completamente custom (nessun modello ONNX pre-addestrato),
-        # si usa direttamente la cosine similarity su embedding FFT dei sample.
-        # openwakeword.custom_verifier_models richiede un pickle sklearn addestrato
-        # su un modello base esistente (alexa, hey_jarvis…) — non applicabile qui.
-        self._sample_embeddings = [
-            self._compute_fft_embedding(self._load_wav(p))
-            for p in wav_paths
-        ]
+        self.models = [self.model_from_audio(load_wav(p), name=p.name) for p in paths]
+        # Centre: mean of the model frames, of 4 s of white noise (fixed seed) and of 2 s of silence.
+        noise = np.random.RandomState(0).randn(4 * SR).astype(np.float32) * 0.05
+        self.center = np.vstack(self.models + [self.embedding(noise), self.embedding(np.zeros(2 * SR, np.float32))]).mean(0)
         self._loaded = True
 
+    def model_from_audio(self, audio: np.ndarray, name: str = "sample") -> np.ndarray:
+        """Embedding sequence of a sample trimmed with the VAD."""
+        word = trim(audio, self._vad)
+        if word is None or len(word) < int(0.1 * SR):
+            raise ValueError(f"{name}: no speech found by the VAD; record the sample again")
+        if touches_end(audio, self._vad):
+            log.warning("%s: speech reaches the end of the file, the word may be truncated", name)
+        return self.embedding(with_margins(word))
+
+    def embedding(self, audio: np.ndarray) -> np.ndarray:
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+        return np.asarray(self._extractor(pcm), dtype=np.float32).reshape(-1, 96)
+
     def is_loaded(self) -> bool:
-        """True se i sample sono stati caricati."""
         return self._loaded
 
-    # ------------------------------------------------------------------
-    # Elaborazione chunk audio
-    # ------------------------------------------------------------------
-
-    def process_chunk(self, audio_chunk: np.ndarray, sample_rate: int = 16000) -> bool:
-        """Processa un chunk audio e restituisce True se il wake word e' rilevato.
-
-        Usa il custom verifier di openWakeWord: cosine similarity tra l'embedding
-        del chunk corrente e gli embedding dei sample positivi. Se il percorso
-        primario (openwakeword.Model) non e' disponibile, ripega su cosine
-        similarity manuale basata su FFT.
-
-        Args:
-            audio_chunk: Numpy array float32 di shape (N,) o (N, channels).
-                         Tipicamente prodotto da AudioCapture.queue (float32).
-            sample_rate: Frequenza di campionamento in Hz (default 16000).
-
-        Returns:
-            True se il wake word e' rilevato con confidenza >= sensitivity.
-
-        Raises:
-            RuntimeError: Se load() non e' stato ancora chiamato.
-        """
+    def _require_loaded(self) -> None:
         if not self._loaded:
-            raise RuntimeError(
-                "WakeWordDetector non caricato. Chiama load() prima di process_chunk()."
-            )
+            raise RuntimeError("WakeWordDetector not loaded. Call load() first.")
 
-        # Normalizza a mono (N,) — prende il primo canale se multi-canale
-        if audio_chunk.ndim > 1:
-            mono = audio_chunk[:, 0]
+    # -- judgment -----------------------------------------------------
+
+    def distance(self, sequence: np.ndarray) -> float:
+        """Minimum distance of the embedding sequence from the samples."""
+        return min((dtw_subsequence(m, sequence, self.center) for m in self.models), default=float("inf"))
+
+    def segment_distance(self, audio: np.ndarray) -> float:
+        self._require_loaded()
+        mono = audio[:, 0] if audio.ndim > 1 else audio.ravel()
+        self.last_distance = self.distance(self.embedding(with_margins(mono)))
+        return self.last_distance
+
+    def detect_segment(self, audio: np.ndarray, sample_rate: int = SR) -> bool:
+        """True if the word falls inside the segment (anywhere)."""
+        if sample_rate != SR:
+            raise ValueError(f"sample rate {sample_rate} Hz, expected {SR}")
+        return self.segment_distance(audio) <= self.soglia_dtw
+
+    def process_chunk(self, audio_chunk: np.ndarray, sample_rate: int = SR) -> bool:
+        """Streaming: add the piece and judge the last `STREAM_WINDOW_S` seconds.
+
+        Confirms after `min_detections` consecutive evaluations under the threshold; after a hit the
+        history is reset, so the same utterance does not fire twice.
+        """
+        self._require_loaded()
+        if sample_rate != SR:
+            raise ValueError(f"sample rate {sample_rate} Hz, expected {SR}")
+        mono = audio_chunk[:, 0] if audio_chunk.ndim > 1 else audio_chunk.ravel()
+        if self._af is None:                       # injected extractor: window recomputed
+            self._history = np.concatenate([getattr(self, "_history", np.zeros(0, np.float32)), mono])
+            self._history = self._history[-int(STREAM_WINDOW_S * SR):]
+            latest = self._history
+            if float(np.sqrt(np.mean(mono ** 2))) < RMS_SILENCE:
+                self._consecutive = 0
+                return False
+            self.last_distance = self.distance(self.embedding(latest))
         else:
-            mono = audio_chunk.ravel()
+            self._af((np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16))
+            if float(np.sqrt(np.mean(mono ** 2))) < RMS_SILENCE:
+                self._consecutive = 0
+                return False
+            n = int(STREAM_WINDOW_S * SR / 1280)
+            self.last_distance = self.distance(self._af.get_features(n)[0])
+        if self.last_distance <= self.soglia_dtw:
+            self._consecutive += 1
+            if self._consecutive >= self._min_detections:
+                self.reset()
+                return True
+        else:
+            self._consecutive = 0
+        return False
 
-        # Energy gate: ignora frame silenzio/rumore ambiente prima di calcolare
-        # la similarity. Evita falsi positivi su rumore di fondo.
-        # RMS tipico parlato: 0.05–0.30; silenzio/rumore: < 0.003.
-        rms = float(np.sqrt(np.mean(mono ** 2)))
-        if rms < 0.003:
-            return False
-        return self._process_chunk_fallback(mono)
-
-    # ------------------------------------------------------------------
-    # Loop asincrono attesa wake word
-    # ------------------------------------------------------------------
+    def reset(self) -> None:
+        self._consecutive = 0
+        self._history = np.zeros(0, np.float32)
+        if self._af is not None:
+            self._af.reset()
 
     async def wait_for_wake_word(self, capture: "AudioCapture") -> None:
-        """Loop asincrono: legge dalla queue di capture finche' non rileva il wake word.
-
-        Blocca finche' la parola chiave non viene pronunciata. I frame vengono
-        letti dalla queue thread-safe di AudioCapture tramite run_in_executor
-        per non bloccare il loop asincrono.
-
-        Args:
-            capture: AudioCapture gia' avviato (capture.start() gia' chiamato).
-                     La queue deve produrre numpy array float32 di shape
-                     (blocksize, channels).
-
-        Raises:
-            RuntimeError: Se load() non e' stato ancora chiamato.
-        """
-        if not self._loaded:
-            raise RuntimeError(
-                "WakeWordDetector non caricato. Chiama load() prima di wait_for_wake_word()."
-            )
-
-        import collections  # noqa: PLC0415
-        import logging as _log  # noqa: PLC0415
-        log = _log.getLogger(__name__)
-
+        """Read from the AudioCapture queue until the word fires (streaming path)."""
+        self._require_loaded()
         loop = asyncio.get_running_loop()
-        # Finestra scorrevole: accumula ~500ms di audio prima di confrontare.
-        # 16000 Hz * 0.5s = 8000 campioni; chunk = 512 → 16 chunk per finestra.
-        _SR: int = 16000
-        _WIN_MS: int = 500
-        _CHUNK: int = 512
-        win_chunks: int = max(1, int(_SR * _WIN_MS / 1000) // _CHUNK)  # 15 chunk
-        window: "collections.deque[np.ndarray]" = collections.deque(maxlen=win_chunks)
-        consecutive: int = 0
-        frames_seen: int = 0
+        self.reset()
+        stop_event = threading.Event()
 
-        while True:
-            frame: np.ndarray = await loop.run_in_executor(None, capture.queue.get)
-            frames_seen += 1
-            if frames_seen == 1 or frames_seen % 100 == 0:
-                log.debug("WakeWord: frame #%d ricevuto (queue ok)", frames_seen)
+        def _read() -> Optional[np.ndarray]:
+            # Timed wait with retry: if the task is cancelled the pool thread
+            # exits within FRAME_WAIT_S instead of staying on get() and consuming the next frame.
+            while not stop_event.is_set():
+                try:
+                    return capture.queue.get(timeout=FRAME_WAIT_S)
+                except queue.Empty:
+                    continue
+            return None
 
-            # Normalizza a mono (N,) e aggiungi alla finestra (maxlen gestisce lo scorrimento)
-            mono = frame[:, 0] if frame.ndim > 1 else frame.ravel()
-            window.append(mono)
-
-            # Valuta solo quando la finestra è piena (almeno win_chunks chunk)
-            if len(window) < win_chunks:
-                continue
-
-            # Concatena e calcola RMS sull'intero segmento da 500ms
-            segment = np.concatenate(list(window))
-            rms = float(np.sqrt(np.mean(segment ** 2)))
-
-            # Confronta con i sample — logga sempre per diagnostica
-            embedding = self._compute_fft_embedding(segment)
-            max_sim = max(
-                self._cosine_similarity(embedding, ref)
-                for ref in self._sample_embeddings
-            ) if self._sample_embeddings else 0.0
-
-            log.debug("WakeWord: RMS=%.4f sim=%.3f (soglia=%.2f)", rms, max_sim, self._sensitivity)
-
-            if rms < 0.003:
-                consecutive = 0
-                continue
-
-            if max_sim >= self._sensitivity:
-                consecutive += 1
-                log.debug(
-                    "WakeWord: match %d/%d (sim=%.3f)", consecutive, self._min_detections, max_sim
-                )
-                if consecutive >= self._min_detections:
-                    return  # confermato
-            else:
-                consecutive = 0
-
-    # ------------------------------------------------------------------
-    # Metodi privati: fallback manuale (cosine similarity su FFT)
-    # ------------------------------------------------------------------
-
-    def _load_wav(self, wav_path: Path) -> np.ndarray:
-        """Carica un file WAV e lo restituisce come array float32 mono.
-
-        Usa solo stdlib (wave), senza dipendenze esterne.
-
-        Args:
-            wav_path: Percorso al file WAV (mono o stereo, int16 o int32).
-
-        Returns:
-            Array float32 mono normalizzato in [-1.0, 1.0].
-
-        Raises:
-            ValueError: Se il formato del file WAV non e' supportato.
-        """
-        with wave.open(str(wav_path), "rb") as wf:
-            n_frames = wf.getnframes()
-            n_channels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            raw = wf.readframes(n_frames)
-
-        if sampwidth == 2:  # int16 — formato standard per audio a 16kHz
-            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        elif sampwidth == 4:  # int32
-            samples = (
-                np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2_147_483_648.0
-            )
-        else:
-            raise ValueError(
-                f"Formato WAV non supportato: sample width {sampwidth} byte "
-                f"in {wav_path}. Atteso int16 (2) o int32 (4)."
-            )
-
-        # Prende il primo canale se stereo
-        if n_channels > 1:
-            samples = samples.reshape(-1, n_channels)[:, 0]
-
-        return samples
-
-    def _compute_fft_embedding(self, audio: np.ndarray, n_fft: int = 4096) -> np.ndarray:
-        """Computa una firma spettrale FFT normalizzata (L2) dell'audio.
-
-        L'embedding e' un vettore di magnitudini FFT L2-normalizzato.
-        Usato solo nel percorso di fallback manuale.
-
-        Args:
-            audio: Array float32 mono.
-            n_fft: Numero di campioni usati per la FFT (default 4096).
-
-        Returns:
-            Vettore float32 L2-normalizzato di shape (n_fft//2 + 1,).
-        """
-        # Usa al piu' n_fft campioni; zero-pad se il segnale e' piu' corto
-        length = min(len(audio), n_fft)
-        frame = np.zeros(n_fft, dtype=np.float32)
-        frame[:length] = audio[:length]
-
-        fft_mag = np.abs(np.fft.rfft(frame)).astype(np.float32)
-
-        norm = np.linalg.norm(fft_mag)
-        if norm > 0.0:
-            fft_mag = fft_mag / norm
-
-        return fft_mag
-
-    def _cosine_similarity(self, a: np.ndarray, b: np.ndarray) -> float:
-        """Cosine similarity tra due vettori.
-
-        Args:
-            a: Vettore float32 (gia' o non normalizzato).
-            b: Vettore float32 di stessa lunghezza o troncato alla piu' corta.
-
-        Returns:
-            Float in [-1.0, 1.0]; 0.0 se uno dei vettori e' zero.
-        """
-        min_len = min(len(a), len(b))
-        a = a[:min_len]
-        b = b[:min_len]
-        norm_a = np.linalg.norm(a)
-        norm_b = np.linalg.norm(b)
-        if norm_a == 0.0 or norm_b == 0.0:
-            return 0.0
-        return float(np.dot(a, b) / (norm_a * norm_b))
-
-    def _process_chunk_fallback(self, mono: np.ndarray) -> bool:
-        """Percorso fallback: cosine similarity manuale su embedding FFT.
-
-        Confronta l'embedding FFT del chunk corrente con gli embedding
-        pre-computati dei sample positivi. Restituisce True se la
-        similarity massima supera la soglia di sensitivity.
-
-        Args:
-            mono: Array float32 mono (N,) gia' normalizzato a [-1.0, 1.0].
-
-        Returns:
-            True se max(cosine_similarity) >= sensitivity.
-        """
-        if not self._sample_embeddings:
-            return False
-
-        chunk_embedding = self._compute_fft_embedding(mono)
-        max_similarity = max(
-            self._cosine_similarity(chunk_embedding, ref)
-            for ref in self._sample_embeddings
-        )
-        return max_similarity >= self._sensitivity
+        try:
+            while True:
+                frame = await loop.run_in_executor(None, _read)
+                if frame is None:
+                    return
+                if self.process_chunk(frame, SR):
+                    log.debug("WakeWord: fired (distance=%.3f, threshold=%.3f)", self.last_distance, self.soglia_dtw)
+                    return
+        finally:
+            stop_event.set()

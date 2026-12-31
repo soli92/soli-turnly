@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# voice/tools/launch-voice.sh — Wrapper launchd: carica env e avvia il canale vocale.
+# voice/tools/launch-voice.sh — launchd wrapper: load env and start voice channel.
 #
-# Chiamato dal LaunchAgent com.soli.voice-factory.plist.
-# Legge le variabili d'ambiente da ~/.config/soli-voice/env (scritto da install-service.sh).
-# Non usare direttamente: usa install-service.sh per configurare il servizio.
+# Called by LaunchAgent com.soli.voice-factory.plist.
+# Reads environment variables from ~/.config/soli-voice/env (written by install-service.sh).
+# Do not use directly: use install-service.sh to configure the service.
 
 set -euo pipefail
 
@@ -18,7 +18,7 @@ else
     exit 1
 fi
 
-# ANTHROPIC_API_KEY opzionale — richiesta solo con runtime provider: anthropic
+# ANTHROPIC_API_KEY optional — required only with runtime provider: anthropic
 if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
     echo "[voice-factory] WARN: ANTHROPIC_API_KEY non impostata (ok con provider: ollama)" >&2
 fi

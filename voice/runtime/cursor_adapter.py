@@ -1,20 +1,20 @@
 """
-voice/runtime/cursor_adapter.py — Adapter voice channel per factory Cursor (.cursor/rules/).
+voice/runtime/cursor_adapter.py — Voice channel adapter for Cursor factory (.cursor/rules/).
 
-Legge i file .cursor/rules/*.mdc della factory (orchestrator + agenti principali)
-per costruire il system prompt, poi chiama Anthropic API. Il voice channel ottiene
-il contesto reale della factory Cursor invece di essere un chatbot generico.
+Reads factory .cursor/rules/*.mdc files (orchestrator + main agents)
+to build the system prompt, then calls Anthropic API. The voice channel gets
+real Cursor factory context instead of being a generic chatbot.
 
-Questo adapter è il corrispondente Cursor di ClaudeCodeAdapter:
+This adapter is the Cursor counterpart of ClaudeCodeAdapter:
   - Claude Code factory (.claude/)  → ClaudeCodeAdapter (provider: claude-code)
   - Cursor factory    (.cursor/)    → CursorAdapter     (provider: cursor)
 
 Config (voice_channel.runtime):
   provider: cursor
-  cursor_rules_dir: ".cursor/rules"   # path relativo alla factory root
-  cursor_max_rules_chars: 8000        # caratteri max di regole nel system prompt
-  llm_model: "claude-sonnet-4-6"      # modello Anthropic (stesso campo di anthropic)
-  claude_code_max_spoken: 500         # riusato come max_spoken_chars
+  cursor_rules_dir: ".cursor/rules"   # path relative to factory root
+  cursor_max_rules_chars: 8000        # max rule characters in system prompt
+  llm_model: "claude-sonnet-4-6"      # Anthropic model (same field as anthropic)
+  claude_code_max_spoken: 500         # reused as max_spoken_chars
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ _DEFAULT_MODEL = "claude-sonnet-4-6"
 _DEFAULT_MAX_RULES_CHARS = 8000
 _DEFAULT_MAX_SPOKEN = 500
 
-# Regole da caricare in ordine di priorità (partial match sul nome file)
+# Rules to load in priority order (partial match on filename)
 _RULE_PRIORITY = [
     "orchestrator",
     "wiki-query",
@@ -68,7 +68,7 @@ _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 
 
 def _strip_mdc_frontmatter(content: str) -> str:
-    """Rimuove il blocco frontmatter YAML (---...---) da un file .mdc."""
+    """Remove YAML frontmatter block (---...---) from an .mdc file."""
     if not content.startswith("---"):
         return content
     end = content.find("\n---", 3)
@@ -78,7 +78,7 @@ def _strip_mdc_frontmatter(content: str) -> str:
 
 
 def _extract_spoken(text: str, max_chars: int = _DEFAULT_MAX_SPOKEN) -> str:
-    """Rimuove markup e artefatti tecnici, ritorna testo parlabile troncato."""
+    """Remove markup and technical artifacts, return truncated speakable text."""
     text = _ANSI_RE.sub("", text)
     text = _CODE_BLOCK_RE.sub("", text)
     text = _INLINE_CODE_RE.sub(r"\1", text)
@@ -92,17 +92,17 @@ def _extract_spoken(text: str, max_chars: int = _DEFAULT_MAX_SPOKEN) -> str:
 
 
 def _load_cursor_rules(rules_dir: Path, max_chars: int) -> str:
-    """Carica i file .mdc in ordine di priorità fino a max_chars totali."""
+    """Load .mdc files in priority order up to max_chars total."""
     if not rules_dir.exists():
-        logger.warning("CursorAdapter: directory regole non trovata: %s", rules_dir)
+        logger.warning("CursorAdapter: rules directory not found: %s", rules_dir)
         return ""
 
     all_mdcs = list(rules_dir.glob("*.mdc"))
     if not all_mdcs:
-        logger.warning("CursorAdapter: nessun file .mdc in %s", rules_dir)
+        logger.warning("CursorAdapter: no .mdc file in %s", rules_dir)
         return ""
 
-    # Ordina: prima i file in _RULE_PRIORITY, poi gli altri in ordine alfabetico
+    # Sort: files in _RULE_PRIORITY first, then others alphabetically
     def _sort_key(p: Path) -> tuple[int, str]:
         name = p.stem.lower()
         for i, priority_name in enumerate(_RULE_PRIORITY):
@@ -122,7 +122,7 @@ def _load_cursor_rules(rules_dir: Path, max_chars: int) -> str:
                 continue
             segment = f"\n\n### {mdc.stem}\n{content}"
             if total + len(segment) > max_chars:
-                # Tronca per stare nel budget
+                # Truncate to fit budget
                 remaining = max_chars - total
                 if remaining > 200:
                     parts.append(segment[:remaining] + "\n[...]")
@@ -130,21 +130,21 @@ def _load_cursor_rules(rules_dir: Path, max_chars: int) -> str:
             parts.append(segment)
             total += len(segment)
         except OSError as exc:
-            logger.warning("CursorAdapter: errore lettura %s: %s", mdc, exc)
+            logger.warning("CursorAdapter: error reading %s: %s", mdc, exc)
 
     return "".join(parts)
 
 
 class CursorAdapter(FactoryRuntime):
     """
-    Adapter per factory Cursor (.cursor/rules/).
+    Adapter for Cursor factory (.cursor/rules/).
 
-    Costruisce il system prompt dai file .cursor/rules/*.mdc della factory,
-    poi chiama Anthropic API. Il voice channel ottiene il contesto reale
-    della factory Cursor (regole agenti, skill, workflow).
+    Builds system prompt from factory .cursor/rules/*.mdc files,
+    then calls Anthropic API. Voice channel gets real
+    Cursor factory context (agent rules, skills, workflow).
 
-    Ogni turno è indipendente (sessione fresca a ogni utterance).
-    Il system prompt viene costruito una volta sola nel costruttore.
+    Each turn is independent (fresh session per utterance).
+    System prompt is built once in the constructor.
     """
 
     def __init__(
@@ -159,28 +159,28 @@ class CursorAdapter(FactoryRuntime):
         self._max_spoken: int = getattr(rt, "claude_code_max_spoken", _DEFAULT_MAX_SPOKEN)
         self._cancelled: dict[str, bool] = {}
 
-        # Determina la directory delle regole
+        # Determine rules directory
         rules_rel = getattr(rt, "cursor_rules_dir", ".cursor/rules") or ".cursor/rules"
         rules_dir = self._repo_dir / rules_rel
         max_rules_chars = int(getattr(rt, "cursor_max_rules_chars", _DEFAULT_MAX_RULES_CHARS))
 
-        # Costruisce il system prompt una volta sola
+        # Build system prompt once
         rules_content = _load_cursor_rules(rules_dir, max_chars=max_rules_chars)
         if rules_content:
             self._system_prompt = f"{_SYSTEM_PREAMBLE}\n{rules_content}"
             logger.info(
-                "CursorAdapter: system prompt costruito da %s (%d chars)",
+                "CursorAdapter: system prompt built from %s (%d chars)",
                 rules_dir, len(self._system_prompt),
             )
         else:
-            # Fallback: system prompt generico
+            # Fallback: generic system prompt
             self._system_prompt = (
                 "Sei l'assistente vocale di una factory multi-agente. "
                 "Rispondi in italiano, conciso e naturale, adatto alla voce."
             )
-            logger.warning("CursorAdapter: nessuna regola trovata, uso system prompt generico")
+            logger.warning("CursorAdapter: no rules found, using the generic system prompt")
 
-        # Client Anthropic (lazy import)
+        # Anthropic client (lazy import)
         self._client = None
         self._startup_error = ""
         try:
@@ -198,9 +198,9 @@ class CursorAdapter(FactoryRuntime):
     # ------------------------------------------------------------------
 
     async def submit(
-        self, text: str, session_id: str
+        self, text: str, session_id: str, thread: str | None = None
     ) -> AsyncGenerator[RuntimeEvent, None]:
-        """Invia il testo ad Anthropic API con il system prompt della factory Cursor."""
+        """Send text to Anthropic API with Cursor factory system prompt."""
         self._cancelled[session_id] = False
 
         if self._startup_error:
@@ -250,7 +250,7 @@ class CursorAdapter(FactoryRuntime):
         yield Done()
 
         logger.debug(
-            "CursorAdapter: sessione=%s completata (%d chars spoken=%d)",
+            "CursorAdapter: session=%s completed (%d chars spoken=%d)",
             session_id, len(full_text), len(spoken),
         )
 

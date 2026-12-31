@@ -1,11 +1,12 @@
 """
 Voice Channel Factory — entry point.
 
-Utilizzo:
+Usage:
     python -m voice.app                    # usa factory.config.yaml in cwd o parent
-    python -m voice.app --config path.yaml # config esplicita
-    python -m voice.app --dry-run          # verifica dipendenze senza avviare
-    python -m voice.app --list-devices     # lista dispositivi audio
+    python -m voice.app --config path.yaml # explicit config
+    python -m voice.app --dry-run          # verify dependencies without starting
+    python -m voice.app --list-devices     # list audio devices
+    python -m voice.app --handsfree        # start directly in handsfree mode
 """
 from __future__ import annotations
 
@@ -18,27 +19,27 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-# Percorso di default del PID file (coerente con _PIPE_DIR in voice/runtime/).
+# Default PID file path (consistent with _PIPE_DIR in voice/runtime/).
 DEFAULT_PID_PATH = Path.home() / ".local/share/soli-voice/voice.pid"
 
 
 @contextmanager
 def pid_lock(path: Path):
-    """Context manager che serializza l'avvio di voice/app.py tramite PID file.
+    """Context manager that serializes voice/app.py startup via PID file.
 
-    Acquisizione (sincrona, prima dell'event loop):
-      - Crea la directory se assente (AC6).
-      - Se il file esiste, legge il PID e verifica con os.kill(pid, 0):
-          * nessuna eccezione → processo vivo → stampa errore su stderr + sys.exit(1) (AC2)
-          * ProcessLookupError → stale lock → sovrascrittura silenziosa (AC3)
-          * PermissionError → conservativo, trattato come vivo → exit(1)
-          * valore non-int / file corrotto → stale → sovrascrittura silenziosa
-      - Scrive str(os.getpid()) nel file (AC1).
+    Acquisition (synchronous, before event loop):
+      - Create directory if missing (AC6).
+      - If file exists, read PID and verify with os.kill(pid, 0):
+          * no exception → process alive → print error to stderr + sys.exit(1) (AC2)
+          * ProcessLookupError → stale lock → silent overwrite (AC3)
+          * PermissionError → conservative, treated as alive → exit(1)
+          * non-int value / corrupt file → stale → silent overwrite
+      - Write str(os.getpid()) to file (AC1).
 
-    Rilascio (finally — garantito anche su SystemExit / KeyboardInterrupt):
-      - Rimuove il file solo se il PID nel file coincide col proprio (guard anti-race, AC4).
+    Release (finally — guaranteed even on SystemExit / KeyboardInterrupt):
+      - Remove file only if PID in file matches own (anti-race guard, AC4).
 
-    Non introduce dipendenze esterne: stdlib only (os, pathlib, contextlib).
+    No external dependencies: stdlib only (os, pathlib, contextlib).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -48,7 +49,7 @@ def pid_lock(path: Path):
             pid = int(pid_text)
             try:
                 os.kill(pid, 0)
-                # Processo vivo: uscita pulita con messaggio diagnostico.
+                # Process alive: clean exit with diagnostic message.
                 print(
                     f"voice/app.py gia' in esecuzione (PID {pid}). "
                     f"Usa `kill {pid}` per terminarlo.",
@@ -56,10 +57,10 @@ def pid_lock(path: Path):
                 )
                 sys.exit(1)
             except ProcessLookupError:
-                # Stale lock: il processo non esiste piu', sovrascrivere.
+                # Stale lock: process no longer exists, overwrite.
                 pass
             except PermissionError:
-                # Conservativo: trattare come vivo (es. processo di un altro utente).
+                # Conservative: treat as alive (e.g. another user's process).
                 print(
                     f"voice/app.py gia' in esecuzione (PID {pid}). "
                     f"Usa `kill {pid}` per terminarlo.",
@@ -67,7 +68,7 @@ def pid_lock(path: Path):
                 )
                 sys.exit(1)
         except (ValueError, OSError):
-            # Valore non-int o lettura fallita → lock stale, sovrascrivere.
+            # Non-int value or read failed → stale lock, overwrite.
             pass
 
     own_pid = os.getpid()
@@ -75,7 +76,7 @@ def pid_lock(path: Path):
     try:
         yield
     finally:
-        # Guard anti-race: rimuove il file solo se il PID nel file e' ancora il proprio.
+        # Anti-race guard: remove file only if PID in file is still own.
         try:
             if path.exists() and path.read_text(encoding="utf-8").strip() == str(own_pid):
                 path.unlink()
@@ -87,19 +88,22 @@ async def main(
     config_path: str | None = None,
     dry_run: bool = False,
     list_devices: bool = False,
+    handsfree: bool = False,
 ) -> None:
     """
-    Entry point asincrono: carica la config, assembla la catena Fase 1,
-    avvia il ciclo push-to-talk della state machine.
+    Async entry point: load config, assemble Phase 1 chain,
+    start the state machine push-to-talk cycle.
 
     Args:
-        config_path:  Percorso esplicito a factory.config.yaml. Se None, risale
-                      il filesystem dalla cwd (comportamento di default).
-        dry_run:      Se True, instanzia i componenti per verificare le dipendenze
-                      ma non avvia il ciclo push-to-talk.
-        list_devices: Se True, stampa i device audio disponibili e ritorna.
+        config_path:  Explicit path to factory.config.yaml. If None, walk up
+                      the filesystem from cwd (default behavior).
+        dry_run:      If True, instantiate components to verify dependencies
+                      but do not start the push-to-talk cycle.
+        list_devices: If True, print available audio devices and return.
+        handsfree:    If True, start state machine directly in
+                      handsfree mode (equivalent to saying "mani libere" after startup).
     """
-    # 1. Carica config dalla sezione voice_channel: di factory.config.yaml
+    # 1. Load config from voice_channel: section of factory.config.yaml
     from voice.config import load_config
 
     config = load_config(config_path)
@@ -108,7 +112,7 @@ async def main(
         print("voice_channel.enabled: false — imposta enabled: true in factory.config.yaml")
         sys.exit(0)
 
-    # 2. --list-devices: elenca i device audio PortAudio e ritorna
+    # 2. --list-devices: list PortAudio audio devices and return
     if list_devices:
         from voice.audio.devices import list_devices as _list_devices
 
@@ -119,8 +123,8 @@ async def main(
             )
         return
 
-    # 3. PID lock — impedisce avvio di istanze multiple (US-159 AC1, AC4, AC6).
-    #    Il path viene risolto qui (dopo load_config) ma prima dell'assembly audio.
+    # 3. PID lock — prevents multiple instance startup (US-159 AC1, AC4, AC6).
+    #    Path resolved here (after load_config) but before audio assembly.
     pid_path = (
         Path(config.pid_file_path).expanduser()
         if config.pid_file_path
@@ -129,12 +133,12 @@ async def main(
 
     with pid_lock(pid_path):
         from voice.core.side_channel import reset_state_file
-        reset_state_file()  # AC4: reset atomico — prima operazione dentro pid_lock
-        # 4. Configura logging al livello dichiarato in config
+        reset_state_file()  # AC4: atomic reset — first operation inside pid_lock
+        # 4. Configure logging at level declared in config
         logging.basicConfig(level=config.log_level)
 
-        # Import lazy dei componenti: nessuno viene importato a livello di modulo
-        # per rispettare il principio no-op quando voice_channel.enabled: false.
+        # Lazy component imports: none imported at module level
+        # to respect no-op principle when voice_channel.enabled: false.
         from voice.audio.aec import NoOpProcessor, create_aec_processor
         from voice.audio.capture import AudioCapture
         from voice.audio.playback import AudioPlayback, PlaybackFarEndSink
@@ -151,42 +155,42 @@ async def main(
         from voice.vad.silero_vad import SileroVAD
         from voice.vad.wake_word import WakeWordDetector
 
-        # --- Assembla catena Fase 1 ---
+        # --- Assemble Phase 1 chain ---
 
-        # AudioPlayback: riproduzione sincrona TTS via PortAudio.
-        # Creato prima di AudioCapture: il PlaybackFarEndSink (AEC) viene
-        # collegato qui e passato al capture come reference far-end.
+        # AudioPlayback: synchronous TTS playback via PortAudio.
+        # Created before AudioCapture: PlaybackFarEndSink (AEC) is
+        # connected here and passed to capture as far-end reference.
         playback = AudioPlayback(config)
 
-        # AEC pre-filtro opzionale (US-147 AC3, AC4, AC5): cattura → AEC → VAD.
-        # Se aec.enabled=False: NoOpProcessor (nessun import del binding WebRTC APM, AC3).
-        # Se aec.enabled=True: cascata di fallback graceful webrtc-apm→speexdsp→
-        # noisereduce→NoOp+WARNING (AC4); PlaybackFarEndSink collegato al playback
-        # per la reference far-end (segnale TTS in riproduzione).
+        # Optional AEC pre-filter (US-147 AC3, AC4, AC5): capture → AEC → VAD.
+        # If aec.enabled=False: NoOpProcessor (no WebRTC APM binding import, AC3).
+        # If aec.enabled=True: graceful fallback cascade webrtc-apm→speexdsp→
+        # noisereduce→NoOp+WARNING (AC4); PlaybackFarEndSink connected to playback
+        # for far-end reference (TTS signal during playback).
         if config.aec.enabled:
             aec_processor = create_aec_processor(config.aec)
             far_end_sink: PlaybackFarEndSink | None = PlaybackFarEndSink()
             playback.set_far_end_sink(far_end_sink)
         else:
-            # aec.enabled=False: NoOpProcessor esplicito (AC3 — zero overhead, no WebRTC import)
+            # aec.enabled=False: explicit NoOpProcessor (AC3 — zero overhead, no WebRTC import)
             aec_processor = NoOpProcessor()
             far_end_sink = None
 
-        # AudioCapture: cattura PCM dal microfono via PortAudio (callback real-time).
-        # Pipeline: cattura → AEC (pre-filtro, US-147 AC5) → queue → VAD → STT.
+        # AudioCapture: capture PCM from microphone via PortAudio (real-time callback).
+        # Pipeline: capture → AEC (pre-filter, US-147 AC5) → queue → VAD → STT.
         capture = AudioCapture(config, aec_processor=aec_processor, far_end_sink=far_end_sink)
 
-        # VAD + Endpointer (fuori percorso attivo in F1; istanziati per completezza AC1)
-        # NOTE: endpoint_silence_ms e' il campo corretto in VADConfig (non min_silence_ms).
-        # debounce_ms: usa getattr come rete di sicurezza — TSK-333 aggiunge il campo
-        # a VADConfig; in assenza il costruttore di Endpointer usa il default 500 ms.
+        # VAD + Endpointer (off active path in F1; instantiated for AC1 completeness)
+        # NOTE: endpoint_silence_ms is the correct field in VADConfig (not min_silence_ms).
+        # debounce_ms: use getattr as safety net — TSK-333 adds the field
+        # to VADConfig; if absent Endpointer constructor uses default 500 ms.
         vad = Endpointer(
             SileroVAD(threshold=config.vad.threshold),
             silence_threshold_ms=config.vad.endpoint_silence_ms,
             debounce_ms=getattr(config.vad, "debounce_ms", 700),
         )
 
-        # STT: faster-whisper (lazy load del modello al primo transcribe)
+        # STT: faster-whisper (lazy model load on first transcribe)
         stt = FasterWhisperSTT(
             model_size=config.stt.model,
             language=config.stt.language,
@@ -194,10 +198,10 @@ async def main(
             compression_ratio_threshold=config.stt.compression_ratio_threshold,  # US-169
         )
 
-        # TTS: piper-tts (carica modello .onnx nel costruttore; PiperTTS non ha speed)
+        # TTS: piper-tts (loads .onnx model in constructor; PiperTTS has no speed)
         tts = PiperTTS(voice=config.tts.voice, model_dir=config.tts.model_dir)
 
-        # Runtime: dispatch in base a voice_channel.runtime.provider
+        # Runtime: dispatch based on voice_channel.runtime.provider
         _provider = config.runtime.provider
         if _provider == "mock":
             runtime = MockAdapter(config)
@@ -222,11 +226,11 @@ async def main(
         else:
             runtime = CustomLoopAdapter(config)
 
-        # EventRouter: coda asyncio per il TTS (unico choke point, US-143 AC6)
+        # EventRouter: asyncio queue for TTS (sole choke point, US-143 AC6)
         tts_queue: asyncio.Queue[str] = asyncio.Queue()
         router = EventRouter(tts_queue)
 
-        # Wake word detector (opt-in; no-op se wake_word.enabled=false)
+        # Wake word detector (opt-in; no-op if wake_word.enabled=false)
         wake_word_detector = None
         if config.wake_word.enabled:
             wake_word_detector = WakeWordDetector(
@@ -234,11 +238,12 @@ async def main(
                 keyword=config.wake_word.keyword,
                 sensitivity=config.wake_word.sensitivity,
                 min_detections=config.wake_word.min_detections,
+                soglia_dtw=config.wake_word.soglia_dtw,
             )
             try:
                 wake_word_detector.load()
                 print(f"[WAKE WORD] Keyword '{config.wake_word.keyword}' caricata — dì la parola per iniziare.")
-            except (ImportError, FileNotFoundError) as exc:
+            except (ImportError, FileNotFoundError, ValueError) as exc:
                 print(f"[WAKE WORD] WARN: {exc}")
                 print("[WAKE WORD] Fallback a push-to-talk (INVIO).")
                 wake_word_detector = None
@@ -247,7 +252,7 @@ async def main(
             print("Dipendenze caricate. --dry-run: nessuna sessione avviata.")
             return
 
-        # 5. Costruisce la state machine con dipendenze iniettate
+        # 5. Build state machine with injected dependencies
         fsm = VoiceStateMachine(
             config=config,
             capture=capture,
@@ -260,6 +265,11 @@ async def main(
             wake_word_detector=wake_word_detector,
         )
 
+        if handsfree:
+            fsm._handsfree_mode = True
+            fsm._continuous_mode = True
+            print("[HANDSFREE] Modalità handsfree attivata all'avvio — nessun INVIO richiesto.")
+
         print(
             f"Voice Channel Factory avviato"
             f" (modello STT: {config.stt.model}, voce TTS: {config.tts.voice})"
@@ -271,19 +281,19 @@ async def main(
             print("Premi INVIO per parlare — VAD rileva automaticamente la fine della frase.")
         print("Ctrl+C per uscire.")
 
-        # 6. Avvia il loop push-to-talk; run_loop() gestisce KeyboardInterrupt
-        #    internamente e chiama runtime.aclose().
-        #    Il finally interno garantisce capture.stop() in ogni caso;
-        #    il pid_lock context manager (esterno) rimuove il PID file al termine (AC4).
+        # 6. Start push-to-talk loop; run_loop() handles KeyboardInterrupt
+        #    internally and calls runtime.aclose().
+        #    Inner finally ensures capture.stop() in all cases;
+        #    outer pid_lock context manager removes PID file on exit (AC4).
         try:
             await fsm.run_loop()
         finally:
-            reset_state_file()  # AC5: IDLE rewrite allo shutdown ordinario
+            reset_state_file()  # AC5: IDLE rewrite on orderly shutdown
             capture.stop()
 
 
 def cli() -> None:
-    """Entry point sincrono: parse degli argomenti CLI + asyncio.run(main(...))."""
+    """Synchronous entry point: parse CLI arguments + asyncio.run(main(...))."""
     parser = argparse.ArgumentParser(
         description="Voice Channel Factory — canale vocale push-to-talk EP-041."
     )
@@ -291,18 +301,23 @@ def cli() -> None:
         "--config",
         metavar="PATH",
         default=None,
-        help="Percorso esplicito a factory.config.yaml"
-        " (default: ricerca automatica dalla cwd).",
+        help="Explicit path to factory.config.yaml"
+        " (default: automatic search from cwd).",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Verifica che le dipendenze siano installate senza avviare il ciclo vocale.",
+        help="Verify dependencies are installed without starting the voice cycle.",
     )
     parser.add_argument(
         "--list-devices",
         action="store_true",
-        help="Elenca i device audio PortAudio disponibili e termina.",
+        help="List available PortAudio audio devices and exit.",
+    )
+    parser.add_argument(
+        "--handsfree",
+        action="store_true",
+        help="Start directly in handsfree mode (equivalent to saying 'mani libere' after startup).",
     )
     args = parser.parse_args()
 
@@ -312,12 +327,19 @@ def cli() -> None:
                 config_path=args.config,
                 dry_run=args.dry_run,
                 list_devices=args.list_devices,
+                handsfree=args.handsfree,
             )
         )
     except KeyboardInterrupt:
-        # Ctrl+C fuori dal loop asyncio (es. durante l'avvio): uscita pulita.
+        # Ctrl+C outside asyncio loop (e.g. during startup): clean exit.
         pass
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    for _s in (_sys.stdout, _sys.stderr):  # Windows cp1252 console: force utf-8 (state_machine emoji)
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     cli()

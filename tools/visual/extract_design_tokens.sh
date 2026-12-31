@@ -1,44 +1,60 @@
 #!/usr/bin/env bash
 # =============================================================================
-# extract_design_tokens.sh — tool deterministico extract_design_tokens (EP-008, ADR-063 §D)
+# extract_design_tokens.sh — deterministic tool extract_design_tokens (EP-008, ADR-063 §D)
+
 # =============================================================================
 #
-# Parte della capability UX/UI Review (EP-008), allineata al pattern
-# [[thin-agents-fat-skills-refactor]]: questo è il TOOL (logica deterministica, no LLM).
-# La skill `design-tokens-extraction` e l'agente `ux-ui-reviewer` lo richiamano
-# per raccogliere i token CSS computati dal DOM — questo file NON giudica: emette JSON puro.
+# Part of the UX/UI Review capability (EP-008), aligned to the pattern
+
+# [[thin-agents-fat-skills-refactor]]: this is the TOOL (deterministic logic, no LLM).
+
+# The `design-tokens-extraction` skill and the `ux-ui-reviewer` agent call it
+
+# to collect CSS tokens computed by the DOM — this file does NOT judge: it outputs pure JSON.
+
 #
-# Backing eseguibile per il tool `extract_design_tokens` dichiarato in `ux-ui-reviewer.md`.
-# Risolve la root cause #1 di ADR-063 §Contesto (tool_uses: 0 da assenza di backing
-# eseguibile). Fail-loud su dipendenze mancanti: nessun degrado silenzioso (ADR-063 §A).
+# Backing executable for the `extract_design_tokens` tool declared in `ux-ui-reviewer.md`.
+
+# Resolves root cause #1 of ADR-063 §Context (tool_uses: 0 from no backing
+
+# executable). Fail-loud on missing dependencies: no silent degradation (ADR-063 §A).
+
 #
-# Tecnica: Playwright apre il target, inietta JS che legge le CSS custom properties
-# computate dal DOM (:root e varianti). Estrae variabili con namespace DS (`--sd-*`,
+# Technique: Playwright opens the target, injects JS that reads the CSS custom properties
+
+# computed from the DOM (:root and variants). Extracts variables with DS namespace (`--sd-*`,
+
 # `--color-*`, `--spacing-*`, `--radius-*`, `--font-*`, `--shadow-*`, `--motion-*`).
-# Se il namespace non è noto a priori, estrae TUTTE le custom properties e lascia al
-# calling agent la classificazione.
+# If the namespace is not known a priori, extract ALL custom properties and leave al
+
+# calling agent for classification.
 #
 # ADR refs: ADR-063 §D (backing eseguibile), ADR-063 §A (fail-loud),
 #           ADR-008 (Playwright via Bash, no MCP).
 # Wiki: wiki/concepts/ux-ui-review-capability.md  [[ux-ui-review-capability]]
 #
 # -----------------------------------------------------------------------------
-# CONTRATTO INPUT (CLI)
-#   --target <string>   URL http/https della pagina da ispezionare
+# INPUT CONTRACT (CLI)
+
+#   --target <string> http/https URL of the page to inspect
+
 #   --out <file>        file di output JSON (default: stdout)
 #
-# CONTRATTO OUTPUT (JSON)
+# OUTPUT CONTRACT (JSON)
+
 #   { target, tokens: { "<property-name>": "<computed-value>", ... } }
 #
 # EXIT CODES
-#   0  estrazione completata (tokens può essere {} se il target non usa custom properties)
-#   1  errore tecnico (prerequisito mancante, target non raggiungibile, ecc.)
+#   0 extraction completed (tokens can be {} if target does not use custom properties)
+
+#   1 technical error (missing prerequisite, target not reachable, etc.)
+
 # =============================================================================
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# 1. Parsing argomenti CLI
+# 1. CLI argument parsing
 # ---------------------------------------------------------------------------
 TARGET=""
 OUT_FILE=""
@@ -61,7 +77,8 @@ if [[ -z "$TARGET" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Check prerequisiti — fail-loud, nessun degrado silenzioso (ADR-063 §A+§D)
+# 2. Check prerequisites — fail-loud, no silent degradation (ADR-063 §A+§D)
+
 # ---------------------------------------------------------------------------
 if ! command -v node &>/dev/null; then
   echo "Tool extract_design_tokens richiede Node.js: non trovato." >&2
@@ -77,11 +94,13 @@ if ! npx playwright --version >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Estrazione CSS custom properties via Playwright (snippet Node inline)
-#    Legge le custom properties computate su :root e su document.documentElement.
+# 3. CSS custom properties extraction via Playwright (Node inline snippet)
+
+#    Reads the custom properties computed on :root and on document.documentElement.
+
 #    Namespace DS riconosciuti: --sd-*, --color-*, --spacing-*, --radius-*,
 #    --font-*, --shadow-*, --motion-*, --z-*, --size-*, --border-*.
-#    Estrae anche tutte le proprietà non in namespace noto (complete_dump = true).
+#    Also extracts all properties not in known namespace (complete_dump = true).
 # ---------------------------------------------------------------------------
 TARGET="$TARGET" OUT_FILE="$OUT_FILE" node <<'NODE'
 const { chromium } = require('playwright');
@@ -108,7 +127,7 @@ function toUrl(t) {
     const page = await context.newPage();
     await page.goto(toUrl(target), { waitUntil: 'load', timeout: 30000 });
 
-    // Inietta JS per leggere le custom properties computate dal DOM.
+    // Inject JS to read the custom properties computed from the DOM.
     const tokens = await page.evaluate((dsPrefixes) => {
       const result = {};
       const styles = document.styleSheets;
@@ -145,7 +164,7 @@ function toUrl(t) {
       return result;
     }, DS_PREFIXES);
 
-    // Separa token DS da altri (per tracciabilità)
+    // Separate DS tokens from others (for traceability)
     const dsTokens = {};
     const otherTokens = {};
     for (const [k, v] of Object.entries(tokens)) {

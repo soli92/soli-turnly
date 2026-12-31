@@ -2,11 +2,11 @@
 
 Applicazione per la gestione della turnazione del personale e staff.
 
-Questo repo segue il pattern definito in [`PATTERN.md`](PATTERN.md) (v2.42, agent-agnostic,
-multi-adapter, Compression Layer a due assi opt-in; upgrade v2.32 → v2.42 applicato
-2026-09-08 in modalità additiva — vedi [`CHANGELOG.md`](CHANGELOG.md)).
+Questo repo segue il pattern definito in [`PATTERN.md`](PATTERN.md) (v2.52, agent-agnostic,
+multi-adapter, Compression Layer a due assi opt-in; upgrade v2.42 → v2.52 applicato
+2026-12-31 in modalità additiva — vedi [`CHANGELOG.md`](CHANGELOG.md)).
 
-## Meta-prompt versioning (v2.42 — corrente)
+## Meta-prompt versioning (v2.52 — corrente)
 
 Fonte di verità: `factory.config.yaml#pattern_version`. Delta cumulativi
 applicati rispetto a v2.32 (backward compat totale, tutte opt-in):
@@ -20,8 +20,9 @@ applicati rispetto a v2.32 (backward compat totale, tutte opt-in):
 - v2.40 — Backport delta portale-servizi-factory (EP-059: release-manager, tpm-reconcile, deep-functional-probe, release-protocol, statusline-ledger)
 - v2.41 — Refactor Skill Layer / Fleet Health (EP-060, PATTERN §36 — agente fleet-doctor + skill refactor-agent-skills)
 - v2.42 — Session Observability (EP-061 + EP-062, PATTERN §37 — session-analysis + walker fan-in harvest CC 2.1.258+)
+- v2.43 → v2.52 — vedi [`CHANGELOG.md`](CHANGELOG.md) e il CHANGELOG del master
 
-Meta-prompt seed: [`meta-prompts/v2-42/factory-bootstrap.md`](meta-prompts/v2-42/factory-bootstrap.md).
+Ultimo meta-prompt seed copiato nel repo: [`meta-prompts/v2-42/factory-bootstrap.md`](meta-prompts/v2-42/factory-bootstrap.md).
 
 ## Quick start
 

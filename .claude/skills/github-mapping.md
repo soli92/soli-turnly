@@ -36,7 +36,7 @@ potrebbero fallire».
 Default (`mapping.epic_to: milestone`):
 
 - **Milestone GitHub**: titolo `EP-XXX: <title>`, descrizione = body markdown del file (troncato a ~10k chars se necessario).
-- Stato: `open` se `status: in-progress` o `todo`; `closed` se `status: done`.
+- Stato: `open` se `status: in_progress` o `todo`; `closed` se `status: done`.
 - Due date: se `EP-*.md` ha campo `due_date:` nel frontmatter (opzionale), passato come `--due-date`. Altrimenti omesso.
 
 Alternativa (`mapping.epic_to: issue-label`):
@@ -84,7 +84,7 @@ Per Epica/Story/Task il body GitHub è il file locale verbatim **eccetto**:
 
    ```
    ---
-   _Mirror push-only generato da `github-publisher` (PATTERN.md §17). Source of truth: `management/kanban/<path>` nel factory repo._
+   _Mirror push-only generato da `github-publisher` (PATTERN-integration.md §17). Source of truth: `management/kanban/<path>` nel factory repo._
    ```
 
 3. **Wikilink `[[slug]]`**: lasciati testuali (non renderizzati da GitHub). Aggiungi nota al primo wikilink: `<!-- I link [[...]] sono wikilink della knowledge base; risolverli nel factory repo. -->`

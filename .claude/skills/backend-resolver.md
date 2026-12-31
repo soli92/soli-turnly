@@ -1,6 +1,6 @@
 ---
 name: backend-resolver
-description: Risolve il backend di prototipazione ottimale in due assi indipendenti — ASSE 1 (intent utente → backend preferito) e ASSE 2 (availability probe a runtime) — percorrendo la fallback_chain da config e scegliendo il primo backend che soddisfa (asse1 ∩ asse2). Single source of truth condivisa da prototype-generation-protocol (Fase 0) e /prototype-status (EP-035, PATTERN §26). Read-only, pura funzione.
+description: Risolve il backend di prototipazione ottimale in due assi — ASSE 1 (intent → backend preferito) e ASSE 2 (availability probe runtime) — percorrendo la fallback_chain da config. Condivisa da prototype-generation-protocol e /prototype-status. Read-only, pura funzione.
 epic_id: EP-035
 pattern_version: "2.25"
 ---

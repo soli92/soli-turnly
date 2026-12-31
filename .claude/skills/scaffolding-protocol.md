@@ -3,13 +3,8 @@ id: scaffolding-protocol
 version: "1.0"
 scope: tutor EP-045 — scala di scaffolding adattivo
 invoked_by: tutor.md dopo student_model_read (Step 3 loop Apprendimento)
-description: >
-  Definisce la scala di scaffolding adattivo del tutor EP-045 a tre livelli basati
-  sulla stima di padronanza (mastery) del nodo di competenza corrente. Implementa la
-  "zona di sviluppo prossimale": Livello 1 worked example per mastery < 0.4, Livello 2
-  esempio con buchi per 0.4..0.7, Livello 3 problema autonomo per mastery >= 0.7.
-  Gestisce la lettura mastery dallo Student Model, la calibrazione della domanda di
-  richiamo in modalita' Apprendimento e il default per nodi assenti.
+description: >-
+  Scala di scaffolding adattivo del tutor a tre livelli: L1 worked example (mastery sotto 0.4), L2 esempio con buchi (0.4-0.7), L3 problema autonomo (da 0.7 in su). Gestisce lettura mastery dallo Student Model e calibrazione della domanda in modalita' Apprendimento.
 ---
 # Scaffolding Protocol (EP-045)
 

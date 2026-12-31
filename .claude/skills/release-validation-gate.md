@@ -1,6 +1,6 @@
 ---
 name: release-validation-gate
-description: Release validation gate procedurale «nessun tag senza ≥N RUN-REPORT validi» (EP-012, PATTERN §22, ADR-033). 5 step deterministici (Discover → Schema validation → Threshold check + cross-EP → Aggregate → CHANGELOG validation) + bypass `--bypass-validation-gate --reason` con SLA. Skill fat (orchestra). Mai auto-tag (R.P1). Opt-in via `release_governance.battle_test_gate.enabled` (R.P3). Invocata da `.claude/commands/release.md` o caricabile direttamente in chat.
+description: Release validation gate «Nessun tag senza ≥N RUN-REPORT validi». 5 step deterministici (Discover → Schema → Threshold+cross-EP → Aggregate → CHANGELOG) + bypass con SLA. Mai auto-tag. Opt-in via release_governance.battle_test_gate.enabled. Invocata da /release o direttamente in chat.
 ---
 # Skill: release-validation-gate
 
@@ -244,6 +244,27 @@ Append (append-only) a GATE_DIR/<timestamp>-<verdict>.log
 
 Esempio: 2026-06-15T14:32:00Z verdict=pass invoked-by=@soli92 bypass=false dry-run=false runs-consumed=3
 ```
+
+**Formato di `<timestamp>` nel NOME del file — vincolo, non preferenza.**
+
+Usa la forma ISO-8601 **basic** (senza separatori nell'ora): `YYYY-MM-DDTHHMMSSZ`.
+
+```
+corretto:  2026-06-15T143200Z-pass.log
+SBAGLIATO: 2026-06-15T14:32:00Z-pass.log
+```
+
+I due punti sono un carattere **vietato nei nomi file su Windows** (e' il separatore
+di unita': `C:`). Un file che li contiene rende impossibile il `git pull` e il
+`git clone` del repo su Windows, con l'errore `error: invalid path ...` +
+`fatal: unable to checkout working tree` — e non e' riparabile lato client, perche'
+il nome arriva dal repo. Il timestamp **dentro** al file resta invece in forma
+estesa (`2026-06-15T14:32:00Z`): il vincolo riguarda solo il nome.
+
+Stesso vincolo per ogni altro artefatto generato: mai `: < > " | ? *` nei nomi di
+file o cartella, mai spazio o punto finale, mai nomi riservati DOS (`CON`, `PRN`,
+`AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`). Verifica con
+`python3 tools/lint/check-portable-paths.py`.
 
 > Side-channel dedicato per-version (ADR-033 §G), pattern parallelo a `memory/episodic/`,
 > `code_quality/reports/`, `analytics/events/`. Permette audit storico (quante release hanno
